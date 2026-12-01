@@ -12,7 +12,12 @@ dependencies = []
 agent-sandbox = "agent_sandbox.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff", "ty"]
+dev = [
+    "pre-commit>=4.7.0",
+    "pytest>=8",
+    "ruff",
+    "ty",
+]
 
 [build-system]
 requires = ["hatchling>=1.27"]
