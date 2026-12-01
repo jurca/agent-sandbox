@@ -15,6 +15,7 @@ from . import approval, proxyctl, secretfiles, setup, templates
 from .config import (
     ALLOW_BASE_FILE,
     ALLOW_EXTRA_FILE,
+    BLOCK_FILE,
     CONFIG_FILE,
     PROJECT_DIR,
     PROXY_CONF_FILE,
@@ -64,6 +65,7 @@ def init_project(project: Project, image: str, *, force: bool = False) -> list[P
         PROXY_CONF_FILE: templates.TINYPROXY_CONF,
         ALLOW_BASE_FILE: templates.ALLOW_BASE,
         ALLOW_EXTRA_FILE: templates.ALLOW_EXTRA,
+        BLOCK_FILE: templates.BLOCK,
     }
     existing = [name for name in files if (target / name).exists()]
     if existing and not force:

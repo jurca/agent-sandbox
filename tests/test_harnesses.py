@@ -45,7 +45,12 @@ def asked_hosts(out: str) -> list[str]:
 
 
 def run_helper(
-    tmp_path: Path, answers: str, *, fail_once: bool = False, cwd: Path | None = None
+    tmp_path: Path,
+    answers: str,
+    *,
+    fail_once: bool = False,
+    cwd: Path | None = None,
+    status: int = 0,
 ) -> str:
     script = tmp_path / "install-harness"
     script.write_text(harnesses.INSTALL_HARNESS_SH)
@@ -64,8 +69,8 @@ def run_helper(
         cwd=cwd or tmp_path,
         capture_output=True,
         text=True,
-        check=True,
     )
+    assert result.returncode == status, result.stderr
     return result.stdout
 
 
@@ -110,6 +115,38 @@ def test_asks_to_allowlist_only_missing_hosts(
     out = run_helper(tmp_path, "2\n\n", cwd=workspace / "src")
     assert asked_hosts(out) == asked
     assert "agent-sandbox net 10m" in out
+
+
+def make_workspace(tmp_path: Path, files: dict[str, str]) -> Path:
+    workspace = tmp_path / "ws"
+    (workspace / ".agent-sandbox").mkdir(parents=True)
+    for name, text in files.items():
+        (workspace / ".agent-sandbox" / name).write_text(text)
+    return workspace
+
+
+@pytest.mark.parametrize(
+    ("choice", "block", "refused"),
+    [
+        ("2", f"{RELEASES}\n", [RELEASES]),
+        ("2", ".githubusercontent.com  # no GitHub content\n", [RAW, RELEASES]),
+        ("2", "gh.io\n", ["gh.io"]),
+        ("1", ".claude.ai\n", ["claude.ai"]),
+        ("3", "# registry.npmjs.org\nnpmjs.org\n", []),
+    ],
+)
+def test_refuses_to_install_when_the_blocklist_closes_a_host(
+    tmp_path: Path, choice: str, block: str, refused: list[str]
+) -> None:
+    workspace = make_workspace(tmp_path, {"block": block})
+    out = run_helper(tmp_path, f"{choice}\n\n", cwd=workspace, status=1 if refused else 0)
+    if refused:
+        lines = out.splitlines()
+        start = next(i for i, line in enumerate(lines) if "block refuses:" in line) + 1
+        assert [line.strip() for line in lines[start : start + len(refused)]] == refused
+        assert "agent-sandbox net" not in out and "installer from" not in out
+    else:
+        assert "installer from" in out
 
 
 def test_asks_again_after_an_invalid_choice(tmp_path: Path) -> None:

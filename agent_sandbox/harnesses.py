@@ -42,31 +42,55 @@ while :; do
     break
 done
 
-# Whether an allowlist in the nearest .agent-sandbox/ (the workspace's, mounted read-only)
-# lets the host through: same syntax as the proxy reads (`#` comments, `.domain` entries).
-allowlisted() {
-    dir=$PWD
-    while [ ! -d "$dir/.agent-sandbox" ]; do
-        [ "$dir" != / ] || return 1
-        dir=$(dirname "$dir")
-    done
-    for list in allow.base allow.extra; do
-        [ -f "$dir/.agent-sandbox/$list" ] || continue
-        if awk -v host="$1" '
+# The nearest .agent-sandbox/ (the workspace's, mounted read-only), if any.
+config=$PWD
+while [ ! -d "$config/.agent-sandbox" ]; do
+    if [ "$config" = / ]; then config=""; break; fi
+    config=$(dirname "$config")
+done
+
+# Whether one of the given lists in it (allow.base, allow.extra, block) names the host: same
+# syntax as the proxy reads (`#` comments, `.domain` entries).
+listed() {
+    host=$1
+    shift
+    [ -n "$config" ] || return 1
+    for list in "$@"; do
+        [ -f "$config/.agent-sandbox/$list" ] || continue
+        if awk -v host="$host" '
             { sub(/#.*/, ""); for (i = 1; i <= NF; i++) { e = tolower($i)
                 if (e == host || (substr(e, 1, 1) == "." && (substr(e, 2) == host ||
                     substr(host, length(host) - length(e) + 1) == e))) found = 1 } }
-            END { exit !found }' "$dir/.agent-sandbox/$list"; then
+            END { exit !found }' "$config/.agent-sandbox/$list"; then
             return 0
         fi
     done
     return 1
 }
 
+# The installer's hosts that the blocklist refuses: no network session can reach them.
+url_host=${url#*://}
+url_host=${url_host%%/*}
+blocked=""
+for host in $url_host $extra_hosts; do
+    if listed "$host" block; then
+        blocked="$blocked $host"
+    fi
+done
+if [ -n "$blocked" ]; then
+    echo
+    echo "Cannot install $name: it needs hosts that .agent-sandbox/block refuses:"
+    for host in $blocked; do
+        echo "  $host"
+    done
+    echo "To install it, remove them from the blocklist on the host (and approve the change)."
+    exit 1
+fi
+
 # The installer's hosts (space-separated) that no allowlist lets through yet.
 missing=""
 for host in $extra_hosts; do
-    allowlisted "$host" || missing="$missing $host"
+    listed "$host" allow.base allow.extra || missing="$missing $host"
 done
 
 echo

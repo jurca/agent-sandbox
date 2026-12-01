@@ -19,7 +19,7 @@ def test_init_project(repo: Path) -> None:
     p = project_for(repo)
     written = manage.init_project(p, "img:1")
     assert sorted(f.name for f in written) == [
-        "allow.base", "allow.extra", "config.toml", "tinyproxy.conf",
+        "allow.base", "allow.extra", "block", "config.toml", "tinyproxy.conf",
     ]  # fmt: skip
     assert approval.is_approved(p)
     with pytest.raises(SandboxError, match="--force"):

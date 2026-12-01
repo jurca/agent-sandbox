@@ -214,7 +214,10 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
   Filter*, Upstream, Log*, PidFile and rejects those directives here.
 - `allow.base`, `allow.extra`: one host per line, `#` comments. `host` matches exactly; `.host`
   matches the host and all subdomains; no wildcards, no ports.
-- `init --image IMG [--force]` writes all four files (allow.base lists the required hosts of all
+- `block`: same syntax; hosts the proxy always refuses (see §5). No allowlist entry (nor `--allow`
+  host) may lie within a block entry (same spec or narrower); writing a tier fails with the
+  offending entries. A wider allowlist entry may cover a blocked host, which stays closed.
+- `init --image IMG [--force]` writes all five files (allow.base lists the required hosts of all
   supported harnesses, optional ones commented out) and records approval.
 
 ### User: `~/.config/agent-sandbox/config.toml` (never in the repo)
@@ -285,6 +288,10 @@ running are not interrupted and keep the access until the user restarts.
 - Filtering uses tinyproxy `Filter` (ERE, default deny) generated from the allowlists; only
   `ConnectPort 443` by default. Tinyproxy filters by name, never by resolved IP; names resolving into
   10.x are accepted when allowlisted (explicit user decision).
+- Blocklist (`block`): its entries are null-routed (`Upstream http 0.0.0.0:0 "<spec>"`) after all
+  other `Upstream` rules in every tier, so they win in allow-all mode and over a wider allowlist
+  entry that the filter lets through. Hosts the blocklist covers are reported live as
+  `blocked (blocklist)` and never offered for `allow.extra`.
 - The proxy container runs as `nobody` (65534) with all capabilities dropped and `no-new-privileges`;
   on rootless engines that is a sub-uid owning nothing on the host. Its root filesystem stays
   writable because `cp` refuses read-only ones and does not reach a tmpfs. Upstream proxy
@@ -312,9 +319,9 @@ running are not interrupted and keep the access until the user restarts.
   recognised through `NO_PROXY`.
 - Tinyproxy logs at `Connect` level to stderr, i.e. the container log (bounded: json-file 2x10 MB,
   podman k8s-file 10 MB); the CLI follows it with `logs --follow --since` (hostnames only).
-- After a session, hosts that were blocked (or accessed outside allowlists in allow-all) are listed
-  with counts and the user may append them to `allow.extra` (`y`, `N` or `s`elect each); the approval
-  snapshot is updated.
+- After a session, hosts that were blocked (or accessed outside allowlists in allow-all), except
+  blocklisted ones, are listed with counts and the user may append them to `allow.extra` (`y`, `N`
+  or `s`elect each); the approval snapshot is updated.
 
 ## 6. Environment setup
 

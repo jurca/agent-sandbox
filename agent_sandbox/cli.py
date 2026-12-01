@@ -91,6 +91,8 @@ approved last, including after a clone or pull.
                    generates the rest and rejects those directives here
   allow.base       hosts reachable whenever the sandbox runs (model APIs, login)
   allow.extra      hosts reachable only during `agent-sandbox net` and the setup
+  block            hosts always refused, even with --allow-all; allowlists may not name them
+                   (but may cover them: `.example.com` allowed, `ads.example.com` blocked)
   Dockerfile       optional: built on top of the workspace image (see `help setup`)
 Everything else in {PROJECT_DIR}/ is approved as well (a Dockerfile may copy it), and with
 [devcontainer] enabled the whole .devcontainer/ directory too.
@@ -137,7 +139,7 @@ Everything else in {PROJECT_DIR}/ is approved as well (a Dockerfile may copy it)
                    with allow.extra reachable (e.g. "uv sync", "pre-commit install-hooks")
   [setup] start    shell commands run once per container start (base allowlist only)
 
-Allowlist syntax (allow.base, allow.extra, --allow)
+Allowlist syntax (allow.base, allow.extra, block, --allow)
   example.com      exactly that host
   .example.com     that host and all subdomains
   no wildcards, no ports; `#` starts a comment
@@ -231,7 +233,8 @@ time is up, when the command is interrupted, or when it is killed (the proxy con
 the deadline itself). Connections that are already open finish normally.
 
 While a session runs, hosts that were blocked (or, with --allow-all, accessed outside your
-allowlists) are listed live. Afterwards you can add them to allow.extra.
+allowlists) are listed live. Afterwards you can add them to allow.extra, except hosts in the
+block file: those stay refused in every tier and with --allow-all.
 
 --allow-all keeps the internal network closed as far as tinyproxy can tell: hosts in your
 NO_PROXY and private/loopback/link-local IP literals are blocked unless an allowlist names

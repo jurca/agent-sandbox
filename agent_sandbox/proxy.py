@@ -31,6 +31,9 @@ PRIVATE_CIDRS = (
     "0.0.0.0/8",
 )
 
+# An upstream nothing listens on: requests routed to it fail.
+NULL_ROUTE = "http 0.0.0.0:0"
+
 # Directives the toolkit generates itself; the user's static file may not set them.
 MANAGED_DIRECTIVES = frozenset(
     {
@@ -59,7 +62,7 @@ def validate_static_config(text: str, where: str = "tinyproxy.conf") -> None:
         raise SandboxError(
             f"{where} sets directives that agent-sandbox generates itself:\n"
             + "\n".join(bad)
-            + "\nRemove them; use allow.base / allow.extra for hosts."
+            + "\nRemove them; use allow.base / allow.extra / block for hosts."
         )
 
 
@@ -117,6 +120,31 @@ def host_allowed(entries: Iterable[str], host: str) -> bool:
         elif host == entry:
             return True
     return False
+
+
+def blocked_by(blocklist: Iterable[str], entry: str) -> str | None:
+    """The blocklist entry that covers all of `entry` (the same spec or a wider one), if any."""
+    for block in blocklist:
+        if overlaps(entry, block) and narrower(entry, block) == entry:
+            return block
+    return None
+
+
+def check_blocklist(blocklist: Sequence[str], allowlists: Mapping[str, Sequence[str]]) -> None:
+    """Allowlist entries may not name blocked hosts. A wider entry with a blocked part is fine:
+    the blocked part stays closed (`.example.com` allowed, `ads.example.com` blocked)."""
+    bad = [
+        f"  {where}: {entry} (blocked by {block})"
+        for where, entries in allowlists.items()
+        for entry in entries
+        if (block := blocked_by(blocklist, entry))
+    ]
+    if bad:
+        raise SandboxError(
+            "These allowlist entries name blocked hosts:\n"
+            + "\n".join(bad)
+            + "\nRemove them from the allowlist (or from the blocklist)."
+        )
 
 
 def filter_regex(entry: str) -> str:
@@ -296,13 +324,19 @@ def is_internal(host: str, no_proxy: Sequence[str] = ()) -> bool:
 
 
 def upstream_lines(
-    env: ProxyEnv, *, allow_all: bool = False, allowlist: Sequence[str] = ()
+    env: ProxyEnv,
+    *,
+    allow_all: bool = False,
+    allowlist: Sequence[str] = (),
+    blocklist: Sequence[str] = (),
 ) -> list[str]:
     """`Upstream` rules; tinyproxy applies the LAST matching one, so order matters.
 
     NO_PROXY hosts go direct. In allow-all mode the same hosts, and all private ranges,
     are null-routed instead (so the internal network stays closed), except for the parts the
-    allowlists name explicitly, which get their normal route back afterwards.
+    allowlists name explicitly, which get their normal route back afterwards. Blocked hosts
+    are null-routed last, so nothing puts them back (the filter alone would let through a
+    blocked part of an allowlisted domain, and allow-all has no filter).
     """
     via = env.upstream.render() if env.upstream and not env.direct_all else None
     lines: list[str] = [f"Upstream {via}"] if via else []
@@ -311,7 +345,7 @@ def upstream_lines(
     if allow_all:
         nulls = list(dict.fromkeys([*env.no_proxy, *PRIVATE_CIDRS, ".localhost"]))
         for spec in nulls:
-            lines.extend(f'Upstream http 0.0.0.0:0 "{item}"' for item in expand_spec(spec))
+            lines.extend(f'Upstream {NULL_ROUTE} "{item}"' for item in expand_spec(spec))
         for entry in allowlist:
             for null in nulls:
                 if not overlaps(entry, null):
@@ -322,6 +356,8 @@ def upstream_lines(
                 )
                 target = "none" if via is None or in_no_proxy else via
                 lines.extend(f'Upstream {target} "{item}"' for item in expand_spec(spec))
+    for spec in blocklist:
+        lines.extend(f'Upstream {NULL_ROUTE} "{item}"' for item in expand_spec(spec))
     return lines
 
 

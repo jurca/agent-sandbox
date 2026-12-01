@@ -133,17 +133,27 @@ class Observed:
     allowed: list[str]
     allow_all: bool
     no_proxy: tuple[str, ...] = ()
+    blocked: list[str] = field(default_factory=list)
     requested: Counter[str] = field(default_factory=Counter)
     refused: Counter[str] = field(default_factory=Counter)
+
+    def is_blocked(self, host: str) -> bool:
+        """Whether the blocklist closes the host (it is never offered for the allowlist)."""
+        return proxy.host_allowed(self.blocked, host)
 
     def add(self, event: LogEvent) -> str | None:
         """Record an event; return a live message the first time something noteworthy is seen."""
         if event.kind == "refused":
             first = event.host not in self.refused
             self.refused[event.host] += 1
-            return f"blocked: {event.host}" if first else None
+            # A blocked host was already reported at its request, which tinyproxy logs first.
+            return f"blocked: {event.host}" if first and not self.is_blocked(event.host) else None
         first = event.host not in self.requested
         self.requested[event.host] += 1
+        if first and self.is_blocked(event.host):
+            # Reported here: a blocked part of an allowlisted domain (or any host in allow-all)
+            # passes the filter and fails at its null route, so no refusal is logged for it.
+            return f"blocked (blocklist): {event.host}"
         if first and self.allow_all and not proxy.host_allowed(self.allowed, event.host):
             if proxy.is_internal(event.host, self.no_proxy):
                 return f"blocked (internal): {event.host}"
@@ -163,7 +173,7 @@ class Observed:
             )
         else:
             counts = Counter(self.refused)
-        return counts.most_common()
+        return [(host, n) for host, n in counts.most_common() if not self.is_blocked(host)]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -304,7 +314,12 @@ def setup_network(ctx: Context) -> Generator[Observed]:
             entries = proxy.merge_entries(base, extra, session.hosts)
             allow_all = session.allow_all
     log = LogTail(proxyctl.follow_log(engine, project, time.time()))
-    observed = Observed(entries, allow_all, no_proxy=proxy.read_proxy_env(os.environ).no_proxy)
+    observed = Observed(
+        entries,
+        allow_all,
+        no_proxy=proxy.read_proxy_env(os.environ).no_proxy,
+        blocked=proxyctl.read_blocklist(project),
+    )
     stop = threading.Event()
 
     def report() -> None:
@@ -364,7 +379,10 @@ def _watch(
     _install_signal_handlers()
     log = LogTail(proxyctl.follow_log(ctx.engine, project, since))
     observed = Observed(
-        entries, session.allow_all, no_proxy=proxy.read_proxy_env(os.environ).no_proxy
+        entries,
+        session.allow_all,
+        no_proxy=proxy.read_proxy_env(os.environ).no_proxy,
+        blocked=proxyctl.read_blocklist(project),
     )
     tty = sys.stderr.isatty()
     mode = "ALL hosts" if session.allow_all else f"{len(entries)} allowed hosts"
@@ -431,7 +449,7 @@ def _watch(
 def offer_promotion(ctx: Context, observed: Observed) -> None:
     candidates = observed.candidates()
     if not candidates:
-        eprint("No hosts outside your allowlists were accessed or blocked.")
+        eprint("No hosts outside your allowlists (and blocklist) were accessed or blocked.")
         return
     label = "accessed outside" if observed.allow_all else "blocked by"
     eprint(f"\nHosts {label} your allowlists:")

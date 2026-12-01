@@ -64,6 +64,35 @@ def test_net_tier_allow_all_has_no_filter(project: Project) -> None:
     assert "10.1.2.3" in entries
 
 
+def test_blocklist_is_null_routed_in_every_tier(project: Project) -> None:
+    cfg = project.root / ".agent-sandbox"
+    (cfg / "allow.extra").write_text(".example.com\n")
+    (cfg / "block").write_text("ads.example.com  # tracking\n")
+    engine = FakeEngine()
+    proxyctl.write_base_tier(engine, project, None)
+    proxyctl.write_net_tier(engine, project, None, [], allow_all=False)
+    for name in ("base.conf", "net.conf"):
+        assert pushed(engine, project, name).splitlines()[-2] == (
+            'Upstream http 0.0.0.0:0 "ads.example.com"'
+        )
+    proxyctl.write_net_tier(engine, project, None, [], allow_all=True)
+    assert pushed(engine, project, "net.conf").splitlines()[-2] == (
+        'Upstream http 0.0.0.0:0 "ads.example.com"'
+    )
+
+
+def test_allowlists_may_not_name_blocked_hosts(project: Project) -> None:
+    cfg = project.root / ".agent-sandbox"
+    (cfg / "block").write_text(".tracker.io\n")
+    engine = FakeEngine()
+    with pytest.raises(SandboxError, match=r"--allow: x\.tracker\.io \(blocked by \.tracker\.io\)"):
+        proxyctl.write_net_tier(engine, project, None, ["x.tracker.io"], allow_all=True)
+    (cfg / "allow.extra").write_text("tracker.io\n")
+    with pytest.raises(SandboxError, match=r"\.agent-sandbox/allow\.extra: tracker\.io"):
+        proxyctl.write_base_tier(engine, project, None)
+    assert engine.copies == []
+
+
 def test_static_config_is_validated(project: Project) -> None:
     (project.root / ".agent-sandbox" / "tinyproxy.conf").write_text("Port 1\n")
     with pytest.raises(SandboxError, match="generates itself"):
