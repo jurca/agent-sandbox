@@ -29,6 +29,39 @@ repos:
         pass_filenames: false
         always_run: true
 
+  # semgrep's official hook repository; its tag pins the semgrep release, for
+  # all three hooks. Setting `args` replaces the hook's default arguments.
+  - repo: https://github.com/semgrep/pre-commit
+    rev: v1.187.0
+    hooks:
+      - id: semgrep
+        entry: env EIO_BACKEND=posix semgrep
+        args: [scan, --error, --config, .semgrep/registry, --config, .semgrep/rules, --metrics=off, --disable-version-check, --max-memory, "4096"]
+        pass_filenames: false
+        always_run: true
+
+      - id: semgrep
+        entry: env EIO_BACKEND=posix semgrep
+        alias: semgrep-test
+        name: semgrep rule tests
+        args: [--test, --metrics=off, --config, .semgrep/rules, .semgrep/tests]
+        pass_filenames: false
+        files: ^\.semgrep/
+
+      # Validates the rules named by the SEMGREP_RULES environment variable;
+      # run by scripts/refresh_semgrep_rules.py on the rules it downloads.
+      # Without the variable, semgrep refuses: "Nothing to validate".
+      - id: semgrep
+        entry: env EIO_BACKEND=posix semgrep
+        alias: semgrep-validate
+        name: semgrep rule validation
+        args: [scan, --validate, --metrics=off, --disable-version-check]
+        pass_filenames: false
+        always_run: true
+        stages: [manual]
+
+  - repo: local
+    hooks:
       - id: pytest
         name: pytest
         entry: uv run --frozen --only-dev pytest

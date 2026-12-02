@@ -1,0 +1,13 @@
+rules:
+  - id: unchecked-cast
+    pattern-either:
+      - pattern: typing.cast(...)
+      - pattern: typing_extensions.cast(...)
+    message: >-
+      `cast()` is an unchecked assertion that the type checker takes on trust.
+      Narrow raw input with a `TypeIs` guard or the project's validation
+      library instead, so that the annotation is backed by a runtime check. If
+      the cast is genuinely warranted, suppress this finding with
+      `# nosemgrep: unchecked-cast` and a comment saying why it is safe.
+    languages: [python]
+    severity: WARNING

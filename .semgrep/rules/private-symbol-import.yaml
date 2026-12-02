@@ -1,0 +1,25 @@
+rules:
+  - id: private-symbol-import
+    patterns:
+      - pattern: from $MODULE import $NAME
+      # `from . import _submodule` names a module, not a symbol; module
+      # privacy is the import-linter tree visibility contract's business.
+      - metavariable-regex:
+          metavariable: $MODULE
+          regex: ^(?!\.$)
+      # Leading underscore, but not a dunder: `__version__` and friends are
+      # part of a module's public surface, not private names.
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: ^_(?!_.*__$)
+    message: >-
+      Importing the private name `$NAME` from `$MODULE`. Names starting with an
+      underscore are private to the module that defines them (PEP 8): either use
+      that module's public API, or make the name public if it is meant to be
+      shared.
+    # Unit tests may import the private names of the module they test.
+    paths:
+      exclude:
+        - "_tests/"
+    languages: [python]
+    severity: ERROR

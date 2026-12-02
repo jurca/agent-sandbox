@@ -37,9 +37,23 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Deliberately broken imports, checked by `semgrep --test`.
+extend-exclude = [".semgrep/tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.ty.environment]
 python-version = "3.12"
+
+[tool.ty.src]
+# Rule fixtures, checked by `semgrep --test`; they import modules that do not
+# exist.
+exclude = [".semgrep/tests"]
+
+[tool.semgrep-registry]
+# Public semgrep rulesets snapshotted into .semgrep/registry/ by
+# scripts/refresh_semgrep_rules.py; the `semgrep` pre-commit hook scans with
+# that snapshot instead of `--config auto`, which needs network access and
+# picks its rules server-side. Browse the catalog at https://semgrep.dev/r.
+rulesets = ["p/python"]
