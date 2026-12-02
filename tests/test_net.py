@@ -174,7 +174,7 @@ def test_net_session_starts_without_runtime_dir(
 ) -> None:
     ctx = running_ctx(configured)
     monkeypatch.setattr(proxyctl, "wait_for_state", lambda engine, project, wanted: True)
-    monkeypatch.setattr(net, "_watch", lambda ctx, entries, session, **kw: 0)
+    monkeypatch.setattr(net, "_watch", lambda ctx, entries, session, **_kw: 0)
     assert net.run_net(ctx, duration=30, allow=[], allow_all=False, extend=False) == 0
     assert proxyctl.active_deadline(ctx.project) is not None
 

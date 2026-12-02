@@ -259,7 +259,7 @@ def test_offer_ignore_rules_asks_and_appends(
     questions: list[str] = []
     monkeypatch.setattr(manage, "is_tty", lambda: True)
     monkeypatch.setattr(
-        manage, "confirm", lambda question, **kw: questions.append(question) or answer
+        manage, "confirm", lambda question, **_kw: questions.append(question) or answer
     )
     manage.offer_ignore_rules(project_for(repo))
     assert questions == ["Add `.env`, `.env.*`, `*.env` to .gitignore?"]

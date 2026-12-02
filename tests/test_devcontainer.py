@@ -314,7 +314,7 @@ def test_ensure_image_builds_with_frozen_lockfile(
     calls: list[tuple[str, ...]] = []
 
     def run_cli(
-        command: list[str], eng: FakeEngine, *args: str, show_progress: bool = False
+        command: list[str], _engine: FakeEngine, *args: str, show_progress: bool = False
     ) -> CliResult:
         calls.append(args)
         if args[0] == "read-configuration":

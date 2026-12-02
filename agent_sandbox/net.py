@@ -358,7 +358,7 @@ def setup_network(ctx: Context) -> Generator[Observed]:
 
 
 def _install_signal_handlers() -> None:
-    def handler(signum: int, _frame: object) -> None:
+    def handler(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt
 
     for sig in (signal.SIGTERM, signal.SIGHUP):

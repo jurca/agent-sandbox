@@ -90,10 +90,6 @@ def save_record(ctx: Context, record: dict[str, str]) -> None:
     atomic_write(_record_path(ctx), json.dumps(record, sort_keys=True) + "\n", mode=0o600)
 
 
-def forget(project_id: str) -> None:
-    (state_dir() / "setup" / f"{project_id}.json").unlink(missing_ok=True)
-
-
 def create_done(ctx: Context, current: Session, plan: Plan) -> bool:
     record = load_record(ctx)
     return record.get("container") == current.container_id and record.get("create") == steps_hash(

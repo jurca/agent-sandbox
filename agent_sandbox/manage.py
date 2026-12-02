@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -570,7 +569,3 @@ def repair(ctx: Context) -> None:
         reset_volume_ownership(ctx, plan, info.get("Image", ""))
         eprint("Reset ownership of the harness state and isolated volumes.")
     eprint("Done.")
-
-
-def json_dump(data: object) -> str:
-    return json.dumps(data, indent=2, sort_keys=True)
