@@ -69,6 +69,13 @@ repos:
         pass_filenames: false
         always_run: true
 
+      - id: deptry
+        name: deptry
+        entry: uv run --frozen --only-dev deptry .
+        language: system
+        pass_filenames: false
+        always_run: true
+
       - id: pytest
         name: pytest
         entry: uv run --frozen --only-dev pytest

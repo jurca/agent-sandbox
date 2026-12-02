@@ -13,6 +13,7 @@ agent-sandbox = "agent_sandbox.cli:main"
 
 [dependency-groups]
 dev = [
+    "deptry>=0.25.1",
     "import-linter>=2.17",
     "pre-commit>=4.7.0",
     "pytest>=8",
@@ -89,3 +90,9 @@ from within its own package.
 Move the shared code up to a module both sides can see, re-export it from the
 package facade, or - if the dependency is genuinely warranted where it is - add
 it to this contract's ignore_imports."""
+
+[tool.deptry]
+# Development-only code, not part of the distribution: tooling, rule fixtures,
+# the specification, and tests, which import development dependencies such as
+# pytest.
+extend_exclude = ["tools", ".semgrep", "tests"]
