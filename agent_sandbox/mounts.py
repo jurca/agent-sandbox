@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Protocol
 
 from .config import PROJECT_DIR, MountSpec
 from .util import SandboxError, config_dir, runtime_dir, state_dir
@@ -130,6 +131,49 @@ def ensure_mountpoint(root: Path, rel: str, *, file_ok: bool) -> Path:
 # --- sockets ----------------------------------------------------------------------------
 
 
+class _Scan(Protocol):
+    complete: bool
+    entries: int
+
+
+def _walk(
+    root: Path,
+    scan: _Scan,
+    exclude: frozenset[str] = frozenset(),
+    *,
+    max_entries: int,
+    max_seconds: float,
+) -> Iterator[tuple[Path, os.stat_result]]:
+    """Every path below `root` (minus `exclude`, relative to it) with its `lstat`, within a
+    budget counted in `scan`; directories are descended into, symlinks are not followed.
+    Unreadable directories and entries are skipped."""
+    deadline = time.monotonic() + max_seconds
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    scan.entries += 1
+                    if scan.entries >= max_entries or (
+                        scan.entries % 256 == 0 and time.monotonic() > deadline
+                    ):
+                        scan.complete = False
+                        return
+                    path = Path(entry.path)
+                    if path.relative_to(root).as_posix() in exclude:
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        stack.append(path)
+                    yield path, info
+        except OSError:
+            continue
+
+
 @dataclass
 class ScanResult:
     sockets: list[Path] = field(default_factory=list)
@@ -140,37 +184,18 @@ class ScanResult:
 def scan_for_sockets(
     root: Path, *, max_entries: int = SCAN_MAX_ENTRIES, max_seconds: float = SCAN_MAX_SECONDS
 ) -> ScanResult:
-    """Find unix sockets below `root` without following symlinks, within a budget."""
+    """Find unix sockets at or below `root` without following symlinks, within a budget."""
     result = ScanResult()
-    deadline = time.monotonic() + max_seconds
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            if stat.S_ISSOCK(current.lstat().st_mode):
-                result.sockets.append(current)
-                continue
-            if not current.is_dir() or current.is_symlink():
-                continue
-            with os.scandir(current) as entries:
-                for entry in entries:
-                    result.entries += 1
-                    if result.entries >= max_entries or (
-                        result.entries % 256 == 0 and time.monotonic() > deadline
-                    ):
-                        result.complete = False
-                        return result
-                    path = Path(entry.path)
-                    try:
-                        mode = entry.stat(follow_symlinks=False).st_mode
-                    except OSError:
-                        continue
-                    if stat.S_ISSOCK(mode):
-                        result.sockets.append(path)
-                    elif stat.S_ISDIR(mode):
-                        stack.append(path)
-        except OSError:
-            continue
+    try:
+        mode = root.lstat().st_mode
+    except OSError:
+        return result
+    if stat.S_ISSOCK(mode):
+        result.sockets.append(root)
+    elif stat.S_ISDIR(mode):
+        for path, info in _walk(root, result, max_entries=max_entries, max_seconds=max_seconds):
+            if stat.S_ISSOCK(info.st_mode):
+                result.sockets.append(path)
     return result
 
 
@@ -193,38 +218,15 @@ def scan_for_root_files(
     """Paths below `root` (minus `exclude`, relative to it) owned by `owner` (root), and regular
     files with setuid/setgid, within a budget; symlinks are not followed. Setgid directories are
     left out: shared project directories use them to keep their group."""
-    skipped = frozenset(exclude)
     result = RootFileScan()
-    deadline = time.monotonic() + max_seconds
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as entries:
-                for entry in entries:
-                    result.entries += 1
-                    if result.entries >= max_entries or (
-                        result.entries % 256 == 0 and time.monotonic() > deadline
-                    ):
-                        result.complete = False
-                        return result
-                    path = Path(entry.path)
-                    if path.relative_to(root).as_posix() in skipped:
-                        continue
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat.S_ISLNK(info.st_mode):
-                        continue
-                    if info.st_uid == owner:
-                        result.root_owned.append(path)
-                    if stat.S_ISREG(info.st_mode) and info.st_mode & (stat.S_ISUID | stat.S_ISGID):
-                        result.set_id.append(path)
-                    elif stat.S_ISDIR(info.st_mode):
-                        stack.append(path)
-        except OSError:
+    walk = _walk(root, result, frozenset(exclude), max_entries=max_entries, max_seconds=max_seconds)
+    for path, info in walk:
+        if stat.S_ISLNK(info.st_mode):
             continue
+        if info.st_uid == owner:
+            result.root_owned.append(path)
+        if stat.S_ISREG(info.st_mode) and info.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            result.set_id.append(path)
     return result
 
 
