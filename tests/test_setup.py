@@ -5,13 +5,12 @@ import io
 import json
 from collections.abc import Callable, Generator
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from agent_sandbox import devcontainer, net, sandbox, setup, util
 from agent_sandbox.config import ProjectConfig
-from agent_sandbox.devcontainer import Step
+from agent_sandbox.devcontainer import MetadataEntry, Step
 from agent_sandbox.net import Observed
 from agent_sandbox.project import LABEL_HOME, LABEL_WORKSPACE
 from agent_sandbox.sandbox import Context
@@ -20,7 +19,7 @@ from agent_sandbox.util import SandboxError
 from .fakes import FakeEngine
 from .test_sandbox import IMAGE, make_ctx
 
-METADATA: list[dict[str, Any]] = [
+METADATA: list[MetadataEntry] = [
     {"id": "feature/x:1", "onCreateCommand": "feature-oncreate", "postStartCommand": "f-start"},
     {
         "postCreateCommand": {"one": "echo ${localWorkspaceFolder}", "two": ["true"]},
@@ -78,15 +77,14 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def container(engine: FakeEngine, ctx: Context, *, cid: str = "c1", started: str = "t1",
-              metadata: list[dict[str, Any]] | None = None) -> None:  # fmt: skip
+              metadata: list[MetadataEntry] | None = None) -> None:  # fmt: skip
     labels = {LABEL_WORKSPACE: str(ctx.project.root), LABEL_HOME: "/home/dev"}
     if metadata is not None:
         labels[devcontainer.LABEL_METADATA] = json.dumps(metadata)
     engine.add(
         "container", ctx.project.workspace_container, labels,
-        Id=cid, State={"StartedAt": started, "Status": "running"},
+        Id=cid, State={"StartedAt": started, "Status": "running"}, env=["PATH=/bin"],
     )  # fmt: skip
-    engine.objects[("container", ctx.project.workspace_container)]["Config"]["Env"] = ["PATH=/bin"]
 
 
 def plain_ctx(

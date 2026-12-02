@@ -8,7 +8,13 @@ import pytest
 
 from agent_sandbox import engine as engine_mod
 from agent_sandbox.config import UserConfig
-from agent_sandbox.engine import Engine, EngineError, detect_engine, labels_of
+from agent_sandbox.engine import (
+    Engine,
+    EngineError,
+    detect_engine,
+    labels_of,
+    parse_inspected,
+)
 
 from .fakes import FakeEngine, done
 
@@ -20,10 +26,40 @@ def test_base_cmd_context_only_for_docker() -> None:
 
 
 def test_labels_of() -> None:
-    assert labels_of("container", {"Config": {"Labels": {"a": "1"}}}) == {"a": "1"}
-    assert labels_of("image", {"Config": {"Labels": None}, "Labels": {"b": "2"}}) == {"b": "2"}
-    assert labels_of("network", {"Labels": {"c": "3"}}) == {"c": "3"}
-    assert labels_of("volume", {"Labels": None}) == {}
+    def labels(kind: str, info: object) -> dict[str, str]:
+        return labels_of(kind, parse_inspected(info))
+
+    assert labels("container", {"Config": {"Labels": {"a": "1"}}}) == {"a": "1"}
+    assert labels("image", {"Config": {"Labels": None}, "Labels": {"b": "2"}}) == {"b": "2"}
+    assert labels("network", {"Labels": {"c": "3", "d": 4}}) == {"c": "3"}
+    assert labels("volume", {"Labels": None}) == {}
+
+
+def test_parse_inspected_keeps_only_well_typed_fields() -> None:
+    raw = {
+        "Id": 1,
+        "Image": "sha256:i",
+        "State": {"Status": "running", "StartedAt": None},
+        "Config": {"User": ["x"], "Env": ["A=1", 2]},
+        "Mounts": [{"Source": "/s"}, {"Source": 3}, "odd"],
+        "Unread": {"x": 1},
+    }
+    assert parse_inspected(raw) == {
+        "Image": "sha256:i",
+        "State": {"Status": "running"},
+        "Config": {"Env": ["A=1"]},
+        "Mounts": [{"Source": "/s"}, {}, {}],
+    }
+    assert parse_inspected(None) == {}
+
+
+def test_parse_inspected_counts_malformed_privileges_as_set() -> None:
+    assert parse_inspected({"HostConfig": {"Privileged": 1, "CapAdd": "ALL"}}) == {
+        "HostConfig": {"Privileged": True, "CapAdd": ["ALL"]}
+    }
+    assert parse_inspected({"HostConfig": {"Privileged": None, "CapAdd": None}}) == {
+        "HostConfig": {"Privileged": False}
+    }
 
 
 def test_network_subnet_docker_and_podman() -> None:

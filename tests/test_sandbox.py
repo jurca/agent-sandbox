@@ -6,7 +6,6 @@ import socket
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -16,6 +15,7 @@ from agent_sandbox.config import (
     DEFAULT_PROTECTED,
     MountSpec,
     ProjectConfig,
+    ResourceLimits,
     UserConfig,
     load_project_config,
 )
@@ -236,7 +236,7 @@ def test_root_shell_gets_the_users_umask(configured: Path, monkeypatch: pytest.M
     assert args[args.index("--user") + 1] == "0"
 
 
-def _with_limits(configured: Path, engine: FakeEngine, resources: dict[str, Any]) -> Context:
+def _with_limits(configured: Path, engine: FakeEngine, resources: ResourceLimits) -> Context:
     return make_ctx(configured, engine, user=UserConfig(resources=resources))
 
 
@@ -380,9 +380,8 @@ def probing(
 
 def probe_container(engine: FakeEngine, ctx: Context, metadata: list[dict[str, object]]) -> None:
     engine.add("container", ctx.project.workspace_container,
-               {"devcontainer.metadata": json.dumps(metadata)}, Id="c")  # fmt: skip
-    info = engine.objects[("container", ctx.project.workspace_container)]
-    info["Config"]["Env"] = ["PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"]
+               {"devcontainer.metadata": json.dumps(metadata)}, Id="c",
+               env=["PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"])  # fmt: skip
 
 
 def test_probe_user_env_keeps_what_the_shell_adds(configured: Path) -> None:
@@ -975,8 +974,8 @@ def test_remote_env_is_resolved_from_the_container(configured: Path) -> None:
     metadata = [{"remoteEnv": {"P": "${containerEnv:PATH}:/opt", "W": "${localWorkspaceFolder}",
                                "GONE": None}}]  # fmt: skip
     engine.add("container", ctx.project.workspace_container,
-               {"devcontainer.metadata": json.dumps(metadata)}, Id="c")  # fmt: skip
-    engine.objects[("container", ctx.project.workspace_container)]["Config"]["Env"] = ["PATH=/bin"]
+               {"devcontainer.metadata": json.dumps(metadata)},
+               Id="c", env=["PATH=/bin"])  # fmt: skip
     current = sandbox.session(ctx)
     assert sandbox.remote_env(ctx, current) == {"P": "/bin:/opt", "W": str(configured)}
     ctx.config.devcontainer, ctx.config.image = None, IMAGE

@@ -18,7 +18,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, TypeGuard
+from typing import Literal, TypedDict, TypeGuard
 
 from .approval import tree_files, tree_hash
 from .config import DEVCONTAINER_DIR, UserConfig
@@ -29,7 +29,21 @@ from .util import SandboxError, eprint
 
 LABEL_METADATA = "devcontainer.metadata"
 LOCKFILE = "devcontainer-lock.json"
-CREATE_HOOKS = ("onCreateCommand", "updateContentCommand", "postCreateCommand")
+Hook = Literal[
+    "onCreateCommand",
+    "updateContentCommand",
+    "postCreateCommand",
+    "postStartCommand",
+    "postAttachCommand",
+]
+HOOKS: tuple[Hook, ...] = (
+    "onCreateCommand",
+    "updateContentCommand",
+    "postCreateCommand",
+    "postStartCommand",
+    "postAttachCommand",
+)
+CREATE_HOOKS: tuple[Hook, ...] = ("onCreateCommand", "updateContentCommand", "postCreateCommand")
 CONFIG_ORIGIN = "devcontainer.json"
 
 # Keys of devcontainer.json that only take effect when the CLI creates the container. They are
@@ -41,9 +55,58 @@ _CONFIG_ONLY = {
     "appPort": "ports are not published",
 }
 # Container settings that the metadata may carry (from devcontainer.json or a Feature).
-_NOT_APPLIED = ("privileged", "capAdd", "securityOpt", "mounts", "entrypoint")
+NotApplied = Literal["privileged", "capAdd", "securityOpt", "mounts", "entrypoint"]
+_NOT_APPLIED: tuple[NotApplied, ...] = (
+    "privileged",
+    "capAdd",
+    "securityOpt",
+    "mounts",
+    "entrypoint",
+)
+
+UserEnvProbe = Literal["none", "loginShell", "interactiveShell", "loginInteractiveShell"]
+USER_ENV_PROBES: tuple[UserEnvProbe, ...] = (
+    "none",
+    "loginShell",
+    "interactiveShell",
+    "loginInteractiveShell",
+)
+DEFAULT_USER_ENV_PROBE: UserEnvProbe = "loginInteractiveShell"
 
 Command = str | list[str] | dict[str, str | list[str]]
+
+
+class CliResult(TypedDict, total=False):
+    """The JSON result the devcontainers CLI prints, as far as it is read."""
+
+    outcome: str
+    message: str
+    description: str
+    configuration: dict[str, object]  # of `read-configuration`
+
+
+class MetadataEntry(TypedDict, total=False):
+    """One entry of the image's metadata label: a Feature's (with its `id`) or devcontainer.json's.
+
+    `parse_metadata` keeps a field only if it has a usable value of the type declared here.
+    """
+
+    id: str
+    remoteUser: str
+    containerUser: str
+    remoteEnv: dict[str, str | None]
+    userEnvProbe: UserEnvProbe
+    onCreateCommand: Command
+    updateContentCommand: Command
+    postCreateCommand: Command
+    postStartCommand: Command
+    postAttachCommand: Command
+    # Not applied in the sandbox; only that one is set matters.
+    privileged: object
+    capAdd: object
+    securityOpt: object
+    mounts: object
+    entrypoint: object
 
 
 @dataclass(frozen=True)
@@ -77,7 +140,7 @@ def _cli_env(engine: Engine) -> dict[str, str]:
     return env
 
 
-def _result(stdout: str) -> dict[str, Any]:
+def _result(stdout: str) -> CliResult:
     """The CLI prints one JSON object (its result) as the last line of stdout."""
     for line in reversed(stdout.splitlines()):
         line = line.strip()
@@ -87,13 +150,26 @@ def _result(stdout: str) -> dict[str, Any]:
             except json.JSONDecodeError:
                 break
             if isinstance(value, dict):
-                return value
+                return _cli_result(value)
     return {"outcome": "error", "message": "no result from the devcontainers CLI"}
+
+
+def _cli_result(raw: dict[str, object]) -> CliResult:
+    result = CliResult()
+    if isinstance(outcome := raw.get("outcome"), str):
+        result["outcome"] = outcome
+    if isinstance(message := raw.get("message"), str):
+        result["message"] = message
+    if isinstance(description := raw.get("description"), str):
+        result["description"] = description
+    if isinstance(configuration := raw.get("configuration"), dict):
+        result["configuration"] = configuration
+    return result
 
 
 def run_cli(
     command: list[str], engine: Engine, *args: str, show_progress: bool = False
-) -> dict[str, Any]:
+) -> CliResult:
     """Run a CLI subcommand; its log goes to the terminal only when asked or when it fails."""
     process = subprocess.run(
         [*command, *args, "--docker-path", engine.kind],
@@ -115,8 +191,8 @@ def upgrade_hint(user: UserConfig, config_rel: str) -> str:
     return f"{shlex.join(user.devcontainer_cli)} upgrade --workspace-folder . --config {config_rel}"
 
 
-def build_error(result: dict[str, Any], user: UserConfig, config_rel: str) -> SandboxError:
-    message = str(result.get("message") or result.get("description") or "unknown error")
+def build_error(result: CliResult, user: UserConfig, config_rel: str) -> SandboxError:
+    message = result.get("message") or result.get("description") or "unknown error"
     lockfile = str(PurePosixPath(config_rel).parent / LOCKFILE)
     upgrade = upgrade_hint(user, config_rel)
     after = (
@@ -144,7 +220,7 @@ def _inside(path: Path, root: Path) -> bool:
     return path.resolve() == root.resolve() or path.resolve().is_relative_to(root.resolve())
 
 
-def _build_paths(configuration: dict[str, Any]) -> tuple[str | None, str | None]:
+def _build_paths(configuration: dict[str, object]) -> tuple[str | None, str | None]:
     build = configuration.get("build")
     build = build if isinstance(build, dict) else {}
     dockerfile = (
@@ -158,7 +234,7 @@ def _build_paths(configuration: dict[str, Any]) -> tuple[str | None, str | None]
 
 
 def check_configuration(
-    root: Path, config_rel: str, configuration: dict[str, Any]
+    root: Path, config_rel: str, configuration: dict[str, object]
 ) -> tuple[list[str], Path | None]:
     """Refuse what would let agent-written files steer the build; returns (warnings, Dockerfile).
 
@@ -226,7 +302,7 @@ def dockerfile_bases(text: str) -> list[str]:
     return bases
 
 
-def unpinned_bases(configuration: dict[str, Any], dockerfile: Path | None) -> list[str]:
+def unpinned_bases(configuration: dict[str, object], dockerfile: Path | None) -> list[str]:
     refs: list[str] = []
     image = configuration.get("image")
     if isinstance(image, str) and image:
@@ -291,7 +367,7 @@ def ensure_image(
         raise SandboxError(
             f"Could not read {config_rel}: {result.get('message') or result.get('description')}"
         )
-    configuration = result.get("configuration") or {}
+    configuration = result.get("configuration", {})
     warnings, dockerfile = check_configuration(root, config_rel, configuration)
     warnings += [unpinned_warning(ref) for ref in unpinned_bases(configuration, dockerfile)]
     for warning in warnings:
@@ -318,7 +394,7 @@ def ensure_image(
 # --- the image metadata -----------------------------------------------------------------
 
 
-def parse_metadata(labels: dict[str, str]) -> list[dict[str, Any]]:
+def parse_metadata(labels: dict[str, str]) -> list[MetadataEntry]:
     """Feature entries (with their `id`) in install order, then the devcontainer.json entry."""
     raw = labels.get(LABEL_METADATA)
     if not raw:
@@ -328,36 +404,59 @@ def parse_metadata(labels: dict[str, str]) -> list[dict[str, Any]]:
     except json.JSONDecodeError:
         return []
     entries = value if isinstance(value, list) else [value]
-    return [entry for entry in entries if isinstance(entry, dict)]
+    return [_metadata_entry(entry) for entry in entries if isinstance(entry, dict)]
 
 
-def origin(entry: dict[str, Any]) -> str:
-    return str(entry.get("id") or CONFIG_ORIGIN)
+def _metadata_entry(raw: dict[str, object]) -> MetadataEntry:
+    entry = MetadataEntry()
+    if isinstance(feature := raw.get("id"), str) and feature:
+        entry["id"] = feature
+    if isinstance(user := raw.get("remoteUser"), str) and user:
+        entry["remoteUser"] = user
+    if isinstance(user := raw.get("containerUser"), str) and user:
+        entry["containerUser"] = user
+    if isinstance(env := raw.get("remoteEnv"), dict):
+        entry["remoteEnv"] = {
+            key: value
+            for key, value in env.items()
+            if isinstance(key, str) and (value is None or isinstance(value, str))
+        }
+    probe = raw.get("userEnvProbe")
+    for known in USER_ENV_PROBES:
+        if probe == known:
+            entry["userEnvProbe"] = known
+    for hook in HOOKS:
+        if _valid_command(command := raw.get(hook)):
+            entry[hook] = command
+    for key in _NOT_APPLIED:
+        if value := raw.get(key):
+            entry[key] = value
+    return entry
 
 
-def remote_user(metadata: list[dict[str, Any]], image_user: str | None) -> str | None:
+def origin(entry: MetadataEntry) -> str:
+    return entry.get("id", CONFIG_ORIGIN)
+
+
+def remote_user(metadata: list[MetadataEntry], image_user: str | None) -> str | None:
     """The user the CLI would run things as, or None for root (or a bare uid).
 
     Resolved like the CLI does: the last `remoteUser`, else the last `containerUser`, else the
     image's USER.
     """
-    name = None
-    for key in ("remoteUser", "containerUser"):
-        values = [e[key] for e in metadata if isinstance(e.get(key), str) and e[key]]
-        if values:
-            name = values[-1]
-            break
-    if name is None:
-        name = (image_user or "").partition(":")[0]
+    users = [e["remoteUser"] for e in metadata if "remoteUser" in e] or [
+        e["containerUser"] for e in metadata if "containerUser" in e
+    ]
+    name = users[-1] if users else (image_user or "").partition(":")[0]
     if not name or name == "root" or name.isdigit():
         return None
     return name
 
 
-def not_applied(metadata: list[dict[str, Any]]) -> list[str]:
+def not_applied(metadata: list[MetadataEntry]) -> list[str]:
     messages: list[str] = []
     for entry in metadata:
-        found = [key for key in _NOT_APPLIED if entry.get(key)]
+        found = [key for key in _NOT_APPLIED if key in entry]
         if not found:
             continue
         what = ", ".join(found)
@@ -371,34 +470,21 @@ def not_applied(metadata: list[dict[str, Any]]) -> list[str]:
     return messages
 
 
-def remote_env(metadata: list[dict[str, Any]]) -> dict[str, str | None]:
+def remote_env(metadata: list[MetadataEntry]) -> dict[str, str | None]:
     merged: dict[str, str | None] = {}
     for entry in metadata:
-        env = entry.get("remoteEnv")
-        if isinstance(env, dict):
-            for key, value in env.items():
-                if isinstance(key, str) and (value is None or isinstance(value, str)):
-                    merged[key] = value
+        merged.update(entry.get("remoteEnv", {}))
     return merged
 
 
-USER_ENV_PROBES = ("none", "loginShell", "interactiveShell", "loginInteractiveShell")
-DEFAULT_USER_ENV_PROBE = "loginInteractiveShell"
-
-
-def user_env_probe(metadata: list[dict[str, Any]]) -> str:
+def user_env_probe(metadata: list[MetadataEntry]) -> UserEnvProbe:
     """The last valid `userEnvProbe` (the spec's default when none is set)."""
-    values = [e["userEnvProbe"] for e in metadata if e.get("userEnvProbe") in USER_ENV_PROBES]
+    values = [e["userEnvProbe"] for e in metadata if "userEnvProbe" in e]
     return values[-1] if values else DEFAULT_USER_ENV_PROBE
 
 
-def steps(metadata: list[dict[str, Any]], hook: str) -> list[Step]:
-    found: list[Step] = []
-    for entry in metadata:
-        command = entry.get(hook)
-        if _valid_command(command):
-            found.append(Step(origin(entry), hook, command))
-    return found
+def steps(metadata: list[MetadataEntry], hook: Hook) -> list[Step]:
+    return [Step(origin(entry), hook, entry[hook]) for entry in metadata if hook in entry]
 
 
 def _valid_command(command: object) -> TypeGuard[Command]:

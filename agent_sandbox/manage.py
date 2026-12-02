@@ -22,7 +22,7 @@ from .config import (
     load_project_config,
     load_user_config,
 )
-from .engine import Engine, probe_engines
+from .engine import Engine, Inspected, probe_engines
 from .images import host_uid_for, parse_uid_map
 from .mounts import has_workspace_acl, scan_for_root_files
 from .net import owner_alive
@@ -276,7 +276,7 @@ def status(ctx: Context) -> None:
         print(f"network:    {state} tier{extra}")
     info = engine.inspect("container", project.workspace_container)
     if info:
-        labels = (info.get("Config") or {}).get("Labels") or {}
+        labels = info.get("Config", {}).get("Labels") or {}
         try:
             plan = make_plan(ctx, labels.get(LABEL_HOME))
             current = spec_hash(compute_spec(ctx, plan, engine.image_id(base_ref(ctx))))
@@ -288,7 +288,7 @@ def status(ctx: Context) -> None:
         except SandboxError as exc:
             drift = f"cannot be checked ({exc})"
         print(f"container:  {drift}")
-        if (info.get("State") or {}).get("Status") == "running":
+        if info.get("State", {}).get("Status") == "running":
             print(f"mounts:     {mounts_state(ctx, labels.get(LABEL_HOME))[1]}")
         current = setup.session(ctx)
         done = setup.create_done(ctx, current, setup.plan_for(ctx, current))
@@ -364,15 +364,17 @@ def process_confinement(who: str, status: dict[str, str]) -> tuple[bool, str]:
     return True, f"{who}: seccomp filter, no-new-privileges, no capabilities"
 
 
-def container_privileges(info: dict[str, object]) -> tuple[bool, str]:
-    host = info.get("HostConfig")
-    host = host if isinstance(host, dict) else {}
-    added = host.get("CapAdd") or []
+def container_privileges(info: Inspected) -> tuple[bool, str]:
+    host = info.get("HostConfig", {})
+    added = host.get("CapAdd", [])
     if host.get("Privileged") or added:
-        extra = ", ".join(str(cap) for cap in added) if isinstance(added, list) else str(added)
         return False, (
             "the sandbox container is "
-            + ("privileged" if host.get("Privileged") else f"given capabilities: {extra}")
+            + (
+                "privileged"
+                if host.get("Privileged")
+                else f"given capabilities: {', '.join(added)}"
+            )
         )
     return True, "the sandbox container is not privileged and is given no capabilities"
 
@@ -530,7 +532,7 @@ def doctor(ctx: Context) -> int:
     )
     info = engine.inspect("container", project.workspace_container) or {}
     for mount in info.get("Mounts", []):
-        source = str(mount.get("Source", ""))
+        source = mount.get("Source", "")
         if source.endswith(".sock"):
             report(False, f"a socket is mounted into the sandbox: {source}")
     print(f"\n{'No problems found.' if not problems else f'{problems} problem(s) found.'}")
@@ -565,7 +567,7 @@ def repair(ctx: Context) -> None:
                 failed = share_workspace(ctx, plan, host_uid)
                 eprint(f"Re-applied workspace ACLs ({failed} path(s) could not be changed).")
         info = engine.inspect("container", project.workspace_container) or {}
-        reset_volume_ownership(ctx, plan, str(info.get("Image", "")))
+        reset_volume_ownership(ctx, plan, info.get("Image", ""))
         eprint("Reset ownership of the harness state and isolated volumes.")
     eprint("Done.")
 

@@ -7,7 +7,7 @@ import shlex
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, TypeGuard
+from typing import Literal, TypedDict, TypeGuard
 
 from .util import SandboxError, config_dir
 
@@ -37,6 +37,9 @@ DEFAULT_ISOLATED = (".venv", "node_modules")
 DEFAULT_SECRETS = (".env", ".env.*", "*.env")
 DEFAULT_SECRETS_EXCEPT = (".env.example", ".env.sample", ".env.template")
 DEFAULT_PROXY_BASE_IMAGE = "alpine:3"
+
+# A table of a parsed TOML file: values are only trusted after their type is checked.
+type TomlTable = dict[str, object]
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 _VOLUME_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*$")
@@ -82,7 +85,18 @@ class ProjectConfig:
 # Used for the limits a `[resources]` table leaves out: enough for a harness plus parallel unit
 # tests on a laptop. Machines for large data simply do not opt in.
 DEFAULT_RESOURCES: dict[str, int | str | float] = {"pids": 4096, "memory": "4g", "cpus": 4}
+# A `[resources]` table: limits by name; false lifts one.
+type ResourceLimits = dict[str, int | str | float | bool]
 _MEMORY = re.compile(r"^[0-9]+(\.[0-9]+)?[bkmgt]?$", re.IGNORECASE)
+
+
+class WorkspaceOverride(TypedDict, total=False):
+    """A `[workspaces."/abs/path"]` table of the user config, validated."""
+
+    git: str
+    state_volume: str
+    harness: list[list[str]]
+    resources: ResourceLimits | Literal[False]
 
 
 @dataclass
@@ -94,11 +108,11 @@ class UserConfig:
     state_volume: str = "per-workspace"
     # Tried before the project's harness list: a personal preference among installed harnesses.
     harness: list[list[str]] = field(default_factory=list)
-    workspaces: dict[str, dict[str, Any]] = field(default_factory=dict)
+    workspaces: dict[str, WorkspaceOverride] = field(default_factory=dict)
     proxy_base_image: str | None = None
     devcontainer_cli: list[str] = field(default_factory=lambda: list(DEFAULT_DEVCONTAINER_CLI))
     # None: no limits (the default); a table, even an empty one, opts in.
-    resources: dict[str, int | str | float | bool] | None = None
+    resources: ResourceLimits | None = None
 
     def resource_limits(self, workspace: Path) -> dict[str, str]:
         """The limits for this workspace, as engine argument values; `false` lifts one."""
@@ -141,14 +155,14 @@ def _harness(value: object, where: str) -> list[list[str]]:
     return commands
 
 
-def _table(data: dict[str, Any], key: str, where: str) -> dict[str, Any]:
+def _table(data: TomlTable, key: str, where: str) -> TomlTable:
     value = data.get(key, {})
     if not isinstance(value, dict):
         raise SandboxError(f"{where}: [{key}] must be a table.")
     return value
 
 
-def _only(table: dict[str, Any], allowed: set[str], where: str) -> None:
+def _only(table: TomlTable, allowed: set[str], where: str) -> None:
     unknown = sorted(set(table) - allowed)
     if unknown:
         raise SandboxError(
@@ -167,9 +181,7 @@ def _string_list(value: object, where: str) -> list[str]:
     return list(value)
 
 
-def _secret_settings(
-    workspace: dict[str, Any], where: str
-) -> tuple[list[str], list[str], int | None]:
+def _secret_settings(workspace: TomlTable, where: str) -> tuple[list[str], list[str], int | None]:
     """A project adds to the defaults. It can exempt a name, but not switch the rules off."""
     patterns = list(DEFAULT_SECRETS)
     for pattern in _string_list(workspace.get("secrets", []), f"{where} [workspace] secrets"):
@@ -225,7 +237,7 @@ def _is_home_relative(target: str) -> bool:
     return any(target == p or target.startswith(p + "/") for p in ("~", "{home}"))
 
 
-def _load_toml(path: Path) -> dict[str, Any]:
+def _load_toml(path: Path) -> TomlTable:
     try:
         with path.open("rb") as handle:
             return tomllib.load(handle)
@@ -235,7 +247,7 @@ def _load_toml(path: Path) -> dict[str, Any]:
         raise SandboxError(f"{path}: invalid TOML: {exc}") from exc
 
 
-def _devcontainer_config(data: dict[str, Any], where: str) -> str | None:
+def _devcontainer_config(data: TomlTable, where: str) -> str | None:
     table = _table(data, "devcontainer", where)
     _only(table, {"enabled", "config"}, f"{where} [devcontainer]")
     enabled = table.get("enabled", False)
@@ -263,7 +275,7 @@ def _devcontainer_config(data: dict[str, Any], where: str) -> str | None:
     return str(path)
 
 
-def parse_project_config(data: dict[str, Any], where: str = CONFIG_FILE) -> ProjectConfig:
+def parse_project_config(data: TomlTable, where: str = CONFIG_FILE) -> ProjectConfig:
     _only(
         data,
         {
@@ -335,12 +347,20 @@ def parse_project_config(data: dict[str, Any], where: str = CONFIG_FILE) -> Proj
                 f"{where}: mounts entry {index}: target must be absolute or start with "
                 "`~` or `{home}`."
             )
-        checks = {}
+        checks: dict[str, bool] = {}
         for key in ("check_secrets", "check_sockets"):
-            checks[key] = entry.get(key, True)
-            if not isinstance(checks[key], bool):
+            check = entry.get(key, True)
+            if not isinstance(check, bool):
                 raise SandboxError(f"{where}: mounts entry {index}: {key} must be true or false.")
-        mounts.append(MountSpec(source.rstrip("/") or "/", target.rstrip("/") or "/", **checks))
+            checks[key] = check
+        mounts.append(
+            MountSpec(
+                source.rstrip("/") or "/",
+                target.rstrip("/") or "/",
+                check_secrets=checks["check_secrets"],
+                check_sockets=checks["check_sockets"],
+            )
+        )
 
     workspace = _table(data, "workspace", where)
     _only(
@@ -427,7 +447,7 @@ def load_project_config(workspace: Path) -> ProjectConfig:
     return parse_project_config(data, f"{PROJECT_DIR}/{CONFIG_FILE}")
 
 
-def parse_user_config(data: dict[str, Any], where: str = "user config") -> UserConfig:
+def parse_user_config(data: TomlTable, where: str = "user config") -> UserConfig:
     _only(
         data,
         {
@@ -455,9 +475,10 @@ def parse_user_config(data: dict[str, Any], where: str = "user config") -> UserC
             raise SandboxError(f"{where}: devcontainer_cli must name a command.")
         config.devcontainer_cli = command
     if "engine" in data:
-        if data["engine"] not in ("auto", "docker", "podman"):
+        engine = data["engine"]
+        if not isinstance(engine, str) or engine not in ("auto", "docker", "podman"):
             raise SandboxError(f"{where}: engine must be auto, docker or podman.")
-        config.engine = data["engine"]
+        config.engine = engine
     if "docker_context" in data:
         if not isinstance(data["docker_context"], str):
             raise SandboxError(f"{where}: docker_context must be a string.")
@@ -476,7 +497,7 @@ def parse_user_config(data: dict[str, Any], where: str = "user config") -> UserC
         _only(
             table, {"git", "state_volume", "harness", "resources"}, f'{where} [workspaces."{path}"]'
         )
-        override: dict[str, Any] = {}
+        override: WorkspaceOverride = {}
         if "resources" in table:
             value = table["resources"]
             override["resources"] = (
@@ -493,16 +514,16 @@ def parse_user_config(data: dict[str, Any], where: str = "user config") -> UserC
         config.workspaces[path] = override
     proxy = _table(data, "proxy", where)
     _only(proxy, {"base_image"}, f"{where} [proxy]")
-    if isinstance(proxy.get("base_image"), str):
-        config.proxy_base_image = proxy["base_image"]
+    if isinstance(base_image := proxy.get("base_image"), str):
+        config.proxy_base_image = base_image
     return config
 
 
-def _resources(value: object, where: str) -> dict[str, int | str | float | bool]:
+def _resources(value: object, where: str) -> ResourceLimits:
     if not isinstance(value, dict):
         raise SandboxError(f"{where} must be a table (or `resources = false` for a workspace).")
     _only(value, set(DEFAULT_RESOURCES), where)
-    limits: dict[str, int | str | float | bool] = {}
+    limits: ResourceLimits = {}
     for key, limit in value.items():
         if limit is False:
             limits[key] = False

@@ -11,7 +11,7 @@ import sys
 import tarfile
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import TypedDict
 
 from .config import UserConfig
 from .util import SandboxError
@@ -21,6 +21,139 @@ ENGINE_ENV_ROOTFUL = "AGENT_SANDBOX_ALLOW_ROOTFUL"
 
 class EngineError(SandboxError):
     pass
+
+
+# --- inspect output ---------------------------------------------------------------------
+# The parts of `<kind> inspect` that are read, in the shape docker and podman print them.
+# `parse_inspected` keeps a field only if it has the type declared here.
+
+
+class InspectedState(TypedDict, total=False):
+    Status: str
+    StartedAt: str
+
+
+class InspectedConfig(TypedDict, total=False):
+    User: str
+    Labels: dict[str, str]
+    Env: list[str]
+
+
+class InspectedHostConfig(TypedDict, total=False):
+    Privileged: bool
+    CapAdd: list[str]
+
+
+class InspectedMount(TypedDict, total=False):
+    Source: str
+
+
+class InspectedSubnet(TypedDict, total=False):
+    Subnet: str
+    subnet: str
+
+
+class InspectedIpam(TypedDict, total=False):
+    Config: list[InspectedSubnet]
+
+
+class Inspected(TypedDict, total=False):
+    Id: str
+    Image: str
+    State: InspectedState
+    Config: InspectedConfig
+    HostConfig: InspectedHostConfig
+    Mounts: list[InspectedMount]
+    Labels: dict[str, str]
+    IPAM: InspectedIpam  # docker networks
+    subnets: list[InspectedSubnet]  # podman networks
+    Subnets: list[InspectedSubnet]
+
+
+def _json_object(value: object) -> dict[str, object]:
+    """`value` if it is a JSON object, else an empty one."""
+    return value if isinstance(value, dict) else {}
+
+
+def _labels(value: object) -> dict[str, str]:
+    return {k: v for k, v in _json_object(value).items() if isinstance(v, str)}
+
+
+def _subnets(value: object) -> list[InspectedSubnet]:
+    subnets: list[InspectedSubnet] = []
+    for entry in value if isinstance(value, list) else []:
+        raw, subnet = _json_object(entry), InspectedSubnet()
+        if isinstance(found := raw.get("Subnet"), str):
+            subnet["Subnet"] = found
+        if isinstance(found := raw.get("subnet"), str):
+            subnet["subnet"] = found
+        subnets.append(subnet)
+    return subnets
+
+
+def _state(value: object) -> InspectedState:
+    raw, state = _json_object(value), InspectedState()
+    if isinstance(status := raw.get("Status"), str):
+        state["Status"] = status
+    if isinstance(started := raw.get("StartedAt"), str):
+        state["StartedAt"] = started
+    return state
+
+
+def _config(value: object) -> InspectedConfig:
+    raw, config = _json_object(value), InspectedConfig()
+    if isinstance(user := raw.get("User"), str):
+        config["User"] = user
+    if raw.get("Labels"):
+        config["Labels"] = _labels(raw["Labels"])
+    if isinstance(env := raw.get("Env"), list):
+        config["Env"] = [item for item in env if isinstance(item, str)]
+    return config
+
+
+def _host_config(value: object) -> InspectedHostConfig:
+    """Anything set but malformed counts as set: doctor reports these as privileges."""
+    raw, host = _json_object(value), InspectedHostConfig()
+    if "Privileged" in raw:
+        host["Privileged"] = bool(raw["Privileged"])
+    added = raw.get("CapAdd")
+    if isinstance(added, list):
+        host["CapAdd"] = [str(cap) for cap in added]
+    elif added:
+        host["CapAdd"] = [str(added)]
+    return host
+
+
+def parse_inspected(data: object) -> Inspected:
+    """One object of `<kind> inspect` output, keeping the fields of `Inspected` (if typed so)."""
+    raw, info = _json_object(data), Inspected()
+    if isinstance(value := raw.get("Id"), str):
+        info["Id"] = value
+    if isinstance(value := raw.get("Image"), str):
+        info["Image"] = value
+    if "State" in raw:
+        info["State"] = _state(raw["State"])
+    if "Config" in raw:
+        info["Config"] = _config(raw["Config"])
+    if "HostConfig" in raw:
+        info["HostConfig"] = _host_config(raw["HostConfig"])
+    if isinstance(mounts := raw.get("Mounts"), list):
+        # Every entry is kept: a mount without a usable Source is still a mount.
+        info["Mounts"] = []
+        for entry in mounts:
+            mount = InspectedMount()
+            if isinstance(source := _json_object(entry).get("Source"), str):
+                mount["Source"] = source
+            info["Mounts"].append(mount)
+    if raw.get("Labels"):
+        info["Labels"] = _labels(raw["Labels"])
+    if "IPAM" in raw:
+        info["IPAM"] = InspectedIpam(Config=_subnets(_json_object(raw["IPAM"]).get("Config")))
+    if "subnets" in raw:
+        info["subnets"] = _subnets(raw["subnets"])
+    if "Subnets" in raw:
+        info["Subnets"] = _subnets(raw["Subnets"])
+    return info
 
 
 class Engine:
@@ -55,10 +188,16 @@ class Engine:
         input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [*self.base_cmd(), *args]
-        # Uncaptured output (pull, build) is shown on stderr so stdout stays machine-readable.
-        streams: dict[str, Any] = {"capture_output": True} if capture else {"stdout": 2}
         try:
-            result = subprocess.run(cmd, text=True, input=input, check=False, **streams)
+            result = subprocess.run(
+                cmd,
+                text=True,
+                input=input,
+                check=False,
+                capture_output=capture,
+                # Uncaptured output (pull, build) goes to stderr: stdout stays machine-readable.
+                stdout=None if capture else 2,
+            )
         except FileNotFoundError as exc:
             raise EngineError(f"{self.kind} is not installed: {exc}") from exc
         if check and result.returncode != 0:
@@ -94,7 +233,7 @@ class Engine:
         sys.stderr.flush()
         os.execvp(cmd[0], cmd)
 
-    def inspect(self, kind: str, name: str) -> dict[str, Any] | None:
+    def inspect(self, kind: str, name: str) -> Inspected | None:
         result = self.run(kind, "inspect", name, check=False)
         if result.returncode != 0:
             return None
@@ -102,7 +241,7 @@ class Engine:
             data = json.loads(result.stdout)
         except json.JSONDecodeError:
             return None
-        return data[0] if data else None
+        return parse_inspected(data[0]) if isinstance(data, list) and data else None
 
     def labels(self, kind: str, name: str) -> dict[str, str] | None:
         info = self.inspect(kind, name)
@@ -196,9 +335,9 @@ class Engine:
         info = self.inspect("network", name)
         if not info:
             return None
-        configs = (info.get("IPAM") or {}).get("Config") or []
-        if configs and configs[0].get("Subnet"):
-            return configs[0]["Subnet"]
+        configs = info.get("IPAM", {}).get("Config") or []
+        if configs and (subnet := configs[0].get("Subnet")):
+            return subnet
         subnets = info.get("subnets") or info.get("Subnets") or []
         if subnets:
             return subnets[0].get("subnet") or subnets[0].get("Subnet")
@@ -225,9 +364,9 @@ def tar_archive(files: Mapping[str, str], *, uid: int, gid: int, mode: int = 0o6
     return buffer.getvalue()
 
 
-def labels_of(kind: str, info: dict[str, Any]) -> dict[str, str]:
+def labels_of(kind: str, info: Inspected) -> dict[str, str]:
     if kind in ("container", "image"):
-        labels = (info.get("Config") or {}).get("Labels") or info.get("Labels") or {}
+        labels = info.get("Config", {}).get("Labels") or info.get("Labels") or {}
     else:
         labels = info.get("Labels") or {}
     return dict(labels)

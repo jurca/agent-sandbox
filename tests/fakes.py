@@ -3,20 +3,22 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable, Mapping
-from typing import Any
 
-from agent_sandbox.engine import Engine, EngineError
+from agent_sandbox.engine import Engine, EngineError, labels_of, parse_inspected
 
 Handler = Callable[[tuple[str, ...]], "subprocess.CompletedProcess[str] | str | int | None"]
 
 
 class FakeEngine(Engine):
-    """Records engine invocations; `objects` answers `inspect`, `handlers` script the rest."""
+    """Records engine invocations; `objects` answers `inspect`, `handlers` script the rest.
+
+    `objects` hold what the engine would print, unchecked: `inspect` parses it like real output.
+    """
 
     def __init__(self, kind: str = "docker", *, rootless: bool = True) -> None:
         super().__init__(kind, rootless=rootless)
         self.calls: list[tuple[str, ...]] = []
-        self.objects: dict[tuple[str, str], dict[str, Any]] = {}
+        self.objects: dict[tuple[str, str], dict[str, object]] = {}
         self.handlers: list[tuple[tuple[str, ...], Handler]] = []
         self.files: dict[tuple[str, str], str] = {}  # (container, path) -> content
         self.copies: list[tuple[str, list[str]]] = []  # (container, names) per copy_in
@@ -41,10 +43,22 @@ class FakeEngine(Engine):
     def on(self, prefix: tuple[str, ...], handler: Handler) -> None:
         self.handlers.append((prefix, handler))
 
-    def add(self, kind: str, name: str, labels: dict[str, str], **extra: object) -> None:
-        info: dict[str, Any] = {"Name": name, **extra}
+    def add(
+        self,
+        kind: str,
+        name: str,
+        labels: dict[str, str],
+        *,
+        env: list[str] | None = None,
+        **extra: object,
+    ) -> None:
+        """`env` is a container's or image's Config.Env, `extra` more top-level fields."""
+        info: dict[str, object] = {"Name": name, **extra}
         if kind in ("container", "image"):
-            info.setdefault("Config", {})["Labels"] = labels
+            config: dict[str, object] = {"Labels": labels}
+            if env is not None:
+                config["Env"] = env
+            info["Config"] = config
         else:
             info["Labels"] = labels
         self.objects[(kind, name)] = info
@@ -94,10 +108,8 @@ class FakeEngine(Engine):
         return done(args, "")
 
 
-def _labels(kind: str, info: dict[str, Any]) -> dict[str, str]:
-    if kind in ("container", "image"):
-        return info.get("Config", {}).get("Labels", {})
-    return info.get("Labels", {})
+def _labels(kind: str, info: dict[str, object]) -> dict[str, str]:
+    return labels_of(kind, parse_inspected(info))
 
 
 def done(args: tuple[str, ...], stdout: str, code: int = 0) -> subprocess.CompletedProcess[str]:

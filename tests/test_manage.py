@@ -8,6 +8,7 @@ import pytest
 
 from agent_sandbox import approval, manage
 from agent_sandbox.config import ProjectConfig
+from agent_sandbox.engine import parse_inspected
 from agent_sandbox.project import LABEL_ROLE, LABEL_STATE_SCOPE, make_id, project_for
 from agent_sandbox.util import SandboxError
 
@@ -209,7 +210,7 @@ def test_process_confinement_without_output_fails() -> None:
     ],
 )
 def test_container_privileges(host: dict[str, object], ok: bool, fragment: str) -> None:
-    result = manage.container_privileges({"HostConfig": host})
+    result = manage.container_privileges(parse_inspected({"HostConfig": host}))
     assert result[0] == ok and fragment in result[1]
 
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -127,7 +126,7 @@ def test_full_project_config() -> None:
         ({"image": "i", "proxy": {"image": "x"}}, "unknown key"),
     ],
 )
-def test_project_config_errors(data: dict[str, Any], message: str) -> None:
+def test_project_config_errors(data: dict[str, object], message: str) -> None:
     with pytest.raises(SandboxError, match=message):
         parse_project_config(data)
 
@@ -250,7 +249,7 @@ def test_user_config_overrides() -> None:
         {"unknown": 1},
     ],
 )
-def test_user_config_errors(data: dict[str, Any]) -> None:
+def test_user_config_errors(data: dict[str, object]) -> None:
     with pytest.raises(SandboxError):
         parse_user_config(data)
 
@@ -299,7 +298,7 @@ DEFAULT_LIMITS = {"pids": "4096", "memory": "4g", "cpus": "4"}
         ({"workspaces": {"/only": {"resources": {"pids": 512}}}}, "/other", {}),
     ],
 )  # fmt: skip
-def test_resource_limits(data: dict[str, Any], workspace: str, expected: dict[str, str]) -> None:
+def test_resource_limits(data: dict[str, object], workspace: str, expected: dict[str, str]) -> None:
     assert parse_user_config(data).resource_limits(Path(workspace)) == expected
 
 

@@ -2,20 +2,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from agent_sandbox import devcontainer
 from agent_sandbox.config import UserConfig
-from agent_sandbox.devcontainer import Step, Substitution
+from agent_sandbox.devcontainer import CliResult, MetadataEntry, Step, Substitution
 from agent_sandbox.project import project_for
 from agent_sandbox.util import SandboxError
 
 from .fakes import FakeEngine
 
 # Shaped like the label a prototype build with CLI 0.90.0 produced.
-METADATA = [
+METADATA: list[dict[str, object]] = [
     {"id": "ghcr.io/devcontainers/features/github-cli:1", "customizations": {"vscode": {}}},
     {
         "id": "ghcr.io/devcontainers/features/docker-in-docker:2",
@@ -35,22 +34,54 @@ METADATA = [
 ]
 
 
-def labels() -> dict[str, str]:
-    return {devcontainer.LABEL_METADATA: json.dumps(METADATA)}
+def labels(entries: object = METADATA) -> dict[str, str]:
+    return {devcontainer.LABEL_METADATA: json.dumps(entries)}
+
+
+def parsed(entries: object = METADATA) -> list[MetadataEntry]:
+    return devcontainer.parse_metadata(labels(entries))
 
 
 def test_parse_metadata() -> None:
-    assert devcontainer.parse_metadata(labels()) == METADATA
+    assert parsed() == [
+        {"id": "ghcr.io/devcontainers/features/github-cli:1"},
+        {
+            "id": "ghcr.io/devcontainers/features/docker-in-docker:2",
+            "privileged": True,
+            "entrypoint": "/usr/local/share/docker-init.sh",
+            "mounts": [{"source": "dind-${devcontainerId}", "target": "/var/lib/docker"}],
+            "postStartCommand": "echo feature-start",
+        },
+        {
+            "onCreateCommand": "echo oncreate ${containerWorkspaceFolder}",
+            "postCreateCommand": {"a": "echo a ${localWorkspaceFolder}", "b": ["echo", "b"]},
+            "postAttachCommand": "echo attach",
+            "remoteUser": "dev",
+            "remoteEnv": {"HOST_HOME": "${localEnv:HOME}", "DROP": None},
+        },
+    ]
     assert devcontainer.parse_metadata({}) == []
     assert devcontainer.parse_metadata({devcontainer.LABEL_METADATA: "{bad"}) == []
-    single = {devcontainer.LABEL_METADATA: json.dumps({"remoteUser": "x"})}
-    assert devcontainer.parse_metadata(single) == [{"remoteUser": "x"}]
+    assert parsed({"remoteUser": "x"}) == [{"remoteUser": "x"}]
+
+
+def test_parse_metadata_drops_unusable_values() -> None:
+    raw = {
+        "id": "",
+        "remoteUser": "",
+        "containerUser": 1,
+        "remoteEnv": {"A": "1", "B": 2},
+        "userEnvProbe": "bogus",
+        "privileged": False,
+        "capAdd": [],
+    }
+    assert parsed([raw, "not an entry"]) == [{"remoteEnv": {"A": "1"}}]
 
 
 @pytest.mark.parametrize(
     ("metadata", "image_user", "expected"),
     [
-        (METADATA, "root", "dev"),
+        (parsed(), "root", "dev"),
         ([{"remoteUser": "a"}, {"remoteUser": "b"}], None, "b"),  # the last one wins
         ([{"containerUser": "c"}], "vscode", "c"),
         ([{}], "vscode:vscode", "vscode"),
@@ -61,16 +92,16 @@ def test_parse_metadata() -> None:
     ],
 )
 def test_remote_user(
-    metadata: list[dict[str, Any]], image_user: str | None, expected: str | None
+    metadata: list[MetadataEntry], image_user: str | None, expected: str | None
 ) -> None:
     assert devcontainer.remote_user(metadata, image_user) == expected
 
 
 def test_not_applied_names_the_feature() -> None:
-    messages = devcontainer.not_applied(METADATA)
+    messages = devcontainer.not_applied(parsed())
     assert len(messages) == 1
     assert "docker-in-docker:2 asks for privileged, mounts, entrypoint" in messages[0]
-    own = devcontainer.not_applied([{"capAdd": ["SYS_PTRACE"], "privileged": False}])
+    own = devcontainer.not_applied(parsed([{"capAdd": ["SYS_PTRACE"], "privileged": False}]))
     assert own == ["devcontainer.json: capAdd is not applied in the sandbox"]
 
 
@@ -79,24 +110,26 @@ def test_remote_env_merges_in_order() -> None:
         [{"remoteEnv": {"A": "1", "B": "x"}}, {"remoteEnv": {"A": "2"}}]
     )
     assert merged == {"A": "2", "B": "x"}
-    assert devcontainer.remote_env(METADATA) == {"HOST_HOME": "${localEnv:HOME}", "DROP": None}
+    assert devcontainer.remote_env(parsed()) == {"HOST_HOME": "${localEnv:HOME}", "DROP": None}
 
 
 def test_user_env_probe_takes_the_last_valid_value() -> None:
     assert devcontainer.user_env_probe([]) == "loginInteractiveShell"
-    metadata = [{"userEnvProbe": "none"}, {"userEnvProbe": "interactiveShell"}, {"userEnvProbe": 1}]
+    metadata = parsed(
+        [{"userEnvProbe": "none"}, {"userEnvProbe": "interactiveShell"}, {"userEnvProbe": 1}]
+    )
     assert devcontainer.user_env_probe(metadata) == "interactiveShell"
 
 
 def test_steps_keep_origin_and_order() -> None:
-    assert devcontainer.steps(METADATA, "postStartCommand") == [
+    assert devcontainer.steps(parsed(), "postStartCommand") == [
         Step(
             "ghcr.io/devcontainers/features/docker-in-docker:2",
             "postStartCommand",
             "echo feature-start",
         )
     ]
-    created = devcontainer.steps(METADATA, "postCreateCommand")
+    created = devcontainer.steps(parsed(), "postCreateCommand")
     assert created == [
         Step(
             "devcontainer.json",
@@ -109,7 +142,7 @@ def test_steps_keep_origin_and_order() -> None:
         {"onCreateCommand": [1]},
         {"onCreateCommand": {"x": {"y": "z"}}},
     ]
-    assert devcontainer.steps(broken, "onCreateCommand") == []
+    assert devcontainer.steps(parsed(broken), "onCreateCommand") == []
 
 
 def test_substitution(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -150,7 +183,7 @@ def dc_root(tmp_path: Path) -> Path:
 
 
 def test_check_configuration_accepts_files_inside(dc_root: Path) -> None:
-    conf = {
+    conf: dict[str, object] = {
         "build": {"dockerfile": "Dockerfile", "context": ".."},
         "features": {"./local-feature": {}, "ghcr.io/x/y:1": {}},
     }
@@ -170,13 +203,13 @@ def test_check_configuration_accepts_files_inside(dc_root: Path) -> None:
         ({"features": {"../../feature": {}}}, "local Feature"),
     ],
 )
-def test_check_configuration_refuses(dc_root: Path, conf: dict[str, Any], message: str) -> None:
+def test_check_configuration_refuses(dc_root: Path, conf: dict[str, object], message: str) -> None:
     with pytest.raises(SandboxError, match=message):
         devcontainer.check_configuration(dc_root, ".devcontainer/devcontainer.json", conf)
 
 
 def test_check_configuration_warnings(dc_root: Path) -> None:
-    conf = {
+    conf: dict[str, object] = {
         "build": {"dockerfile": "Dockerfile", "context": ".."},
         "initializeCommand": "touch /tmp/x",
         "runArgs": ["--privileged"],
@@ -282,7 +315,7 @@ def test_ensure_image_builds_with_frozen_lockfile(
 
     def run_cli(
         command: list[str], eng: FakeEngine, *args: str, show_progress: bool = False
-    ) -> dict[str, Any]:
+    ) -> CliResult:
         calls.append(args)
         if args[0] == "read-configuration":
             return {

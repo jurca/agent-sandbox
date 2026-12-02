@@ -14,7 +14,6 @@ import sys
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
 
 from . import approval, devcontainer, harnesses, proxyctl, secretfiles
 from .config import (
@@ -316,7 +315,7 @@ def workspace_image(ctx: Context, *, rebuild: bool = False, pull: bool = False) 
         user_tag = project_tag(ctx.username, ctx.project.id, "user", ref.rpartition(":")[2])
         info = engine.inspect("image", ref) or {}
         metadata = devcontainer.parse_metadata(labels_of("image", info))
-        image_user = (info.get("Config") or {}).get("User")
+        image_user = info.get("Config", {}).get("User")
         remote_user = devcontainer.remote_user(metadata, image_user)
         pull = False  # a local image
     else:
@@ -788,7 +787,7 @@ def ensure_ready(ctx: Context, *, unsafe_sockets: bool = False) -> None:
         if info is None:
             create_sandbox(ctx, unsafe_sockets=unsafe_sockets)
             return
-        labels = (info.get("Config") or {}).get("Labels") or {}
+        labels = info.get("Config", {}).get("Labels") or {}
         owner = labels.get("agent-sandbox.workspace")
         if owner != str(project.root):
             raise SandboxError(
@@ -810,7 +809,7 @@ def ensure_ready(ctx: Context, *, unsafe_sockets: bool = False) -> None:
             )
         if not engine.exists("network", project.network):
             raise SandboxError("The sandbox network is missing. Run `agent-sandbox recreate`.")
-        state = (info.get("State") or {}).get("Status")
+        state = info.get("State", {}).get("Status")
         if state == "running":
             # A start mounts everything afresh; a running container may have lost some.
             check_mounts(ctx, plan, labels.get(LABEL_HOME, f"/home/{ctx.username}"))
@@ -844,19 +843,19 @@ class Session:
     image_env: dict[str, str]
 
     @property
-    def metadata(self) -> list[dict[str, Any]]:
+    def metadata(self) -> list[devcontainer.MetadataEntry]:
         return devcontainer.parse_metadata(self.labels)
 
 
 def session(ctx: Context) -> Session:
     info = ctx.engine.inspect("container", ctx.project.workspace_container) or {}
     labels = labels_of("container", info)  # includes the image's labels
-    env = dict(item.partition("=")[::2] for item in (info.get("Config") or {}).get("Env") or [])
+    env = dict(item.partition("=")[::2] for item in info.get("Config", {}).get("Env", []))
     return Session(
         home=labels.get(LABEL_HOME, f"/home/{ctx.username}"),
         labels=labels,
-        container_id=str(info.get("Id", "")),
-        started_at=str((info.get("State") or {}).get("StartedAt", "")),
+        container_id=info.get("Id", ""),
+        started_at=info.get("State", {}).get("StartedAt", ""),
         image_env=env,
     )
 
