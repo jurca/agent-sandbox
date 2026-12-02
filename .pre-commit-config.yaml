@@ -83,6 +83,13 @@ repos:
 
   - repo: local
     hooks:
+      - id: jscpd
+        name: jscpd
+        entry: uv run --frozen --only-dev jscpd ./agent_sandbox --ignore "./tests/**" --threshold 0.1
+        language: system
+        pass_filenames: false
+        always_run: true
+
       - id: pytest
         name: pytest
         entry: uv run --frozen --only-dev pytest
