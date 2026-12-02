@@ -62,6 +62,13 @@ repos:
 
   - repo: local
     hooks:
+      - id: import-linter
+        name: import-linter
+        entry: uv run --frozen --only-dev lint-imports
+        language: system
+        pass_filenames: false
+        always_run: true
+
       - id: pytest
         name: pytest
         entry: uv run --frozen --only-dev pytest
