@@ -20,6 +20,6 @@ rules:
     # Unit tests may import the private names of the module they test.
     paths:
       exclude:
-        - "_tests/"
+        - "tests/"
     languages: [python]
     severity: ERROR
