@@ -52,6 +52,8 @@ select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "SLF", "ANN", "PGH"]
 # Like the private-symbol-import semgrep rule: unit tests may reach into the
 # private names of the module they test.
 "tests/**" = ["SLF001"]
+# Bare names that only vulture reads; the module is never imported.
+"vulture_allowlist.py" = ["F821", "B018"]
 
 [tool.ty.environment]
 python-version = "3.12"
@@ -59,7 +61,11 @@ python-version = "3.12"
 [tool.ty.src]
 # Rule fixtures, checked by `semgrep --test`; they import modules that do not
 # exist.
-exclude = [".semgrep/tests"]
+exclude = [
+    ".semgrep/tests",
+    # Bare names that only vulture reads; the module is never imported.
+    "vulture_allowlist.py",
+]
 
 [tool.semgrep-registry]
 # Public semgrep rulesets snapshotted into .semgrep/registry/ by
@@ -96,3 +102,7 @@ it to this contract's ignore_imports."""
 # the specification, and tests, which import development dependencies such as
 # pytest.
 extend_exclude = ["tools", ".semgrep", "tests"]
+
+[tool.vulture]
+# The hook passes no filenames, so the paths to analyze live here.
+paths = ["agent_sandbox", "scripts", "tests", "tools", "vulture_allowlist.py"]

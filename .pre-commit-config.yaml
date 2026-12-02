@@ -76,6 +76,13 @@ repos:
         pass_filenames: false
         always_run: true
 
+  - repo: https://github.com/jendrikseipp/vulture
+    rev: v2.16
+    hooks:
+      - id: vulture
+
+  - repo: local
+    hooks:
       - id: pytest
         name: pytest
         entry: uv run --frozen --only-dev pytest
