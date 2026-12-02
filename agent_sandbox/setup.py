@@ -19,7 +19,6 @@ import subprocess
 import threading
 from collections.abc import Generator
 from dataclasses import dataclass
-from pathlib import Path
 
 from . import devcontainer, net
 from .devcontainer import CREATE_HOOKS, Step
@@ -28,6 +27,7 @@ from .sandbox import (
     Session,
     command_with_umask,
     session,
+    setup_record_path,
     substitution,
     user_exec_env,
 )
@@ -39,7 +39,6 @@ from .util import (
     exclusive_lock,
     is_tty,
     runtime_dir,
-    state_dir,
 )
 
 CONFIG_ORIGIN = "config.toml"
@@ -74,20 +73,18 @@ def steps_hash(steps: list[Step]) -> str:
 # --- the record of what ran -------------------------------------------------------------
 
 
-def _record_path(ctx: Context) -> Path:
-    return state_dir() / "setup" / f"{ctx.project.id}.json"
-
-
 def load_record(ctx: Context) -> dict[str, str]:
     try:
-        data = json.loads(_record_path(ctx).read_text())
+        data = json.loads(setup_record_path(ctx.project.id).read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
     return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
 
 
 def save_record(ctx: Context, record: dict[str, str]) -> None:
-    atomic_write(_record_path(ctx), json.dumps(record, sort_keys=True) + "\n", mode=0o600)
+    atomic_write(
+        setup_record_path(ctx.project.id), json.dumps(record, sort_keys=True) + "\n", mode=0o600
+    )
 
 
 def create_done(ctx: Context, current: Session, plan: Plan) -> bool:

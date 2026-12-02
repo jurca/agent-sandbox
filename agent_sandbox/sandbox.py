@@ -1110,6 +1110,11 @@ def is_per_workspace_volume(engine: Engine, name: str) -> bool:
     return labels.get(LABEL_STATE_SCOPE, "per-workspace") == "per-workspace"
 
 
+def setup_record_path(sandbox_id: str) -> Path:
+    """Where the setup layer records what ran; here so that removing the state can forget it."""
+    return state_dir() / "setup" / f"{sandbox_id}.json"
+
+
 def remove_by_id(engine: Engine, sandbox_id: str, *, state: bool) -> list[str]:
     """Remove everything labelled with the given workspace id; returns what was removed."""
     selector = f"agent-sandbox.id={sandbox_id}"
@@ -1129,6 +1134,6 @@ def remove_by_id(engine: Engine, sandbox_id: str, *, state: bool) -> list[str]:
             removed.append(f"volume {name}")
     shutil.rmtree(runtime_dir() / sandbox_id, ignore_errors=True)
     if state:
-        (state_dir() / "setup" / f"{sandbox_id}.json").unlink(missing_ok=True)
+        setup_record_path(sandbox_id).unlink(missing_ok=True)
         secretfiles.forget_rotated(sandbox_id)
     return removed
