@@ -141,7 +141,7 @@ class Engine:
         it reports them (so a remote docker context reports its own host)."""
         if self.kind == "docker":
             result = self.run("info", "--format", "{{json .SecurityOptions}}", check=False)
-            options = _json_or(result.stdout if result.returncode == 0 else "", [])
+            options = _json_or_none(result.stdout if result.returncode == 0 else "")
             if not isinstance(options, list):
                 options = []
             names = {
@@ -151,7 +151,7 @@ class Engine:
             }  # fmt: skip
         else:
             result = self.run("info", "--format", "{{json .Host.Security}}", check=False)
-            security = _json_or(result.stdout if result.returncode == 0 else "", {})
+            security = _json_or_none(result.stdout if result.returncode == 0 else "")
             if not isinstance(security, dict):
                 security = {}
             names = {
@@ -167,7 +167,7 @@ class Engine:
         controller is missing, as on a rootless engine without cgroup v2 delegation."""
         if self.kind == "docker":
             result = self.run("info", "--format", "{{json .}}", check=False)
-            info = _json_or(result.stdout if result.returncode == 0 else "", None)
+            info = _json_or_none(result.stdout if result.returncode == 0 else "")
             if not isinstance(info, dict):
                 return None
             keys = {
@@ -176,7 +176,7 @@ class Engine:
             }  # fmt: skip
             return {name for name, key in keys.items() if info.get(key) is True}
         result = self.run("info", "--format", "{{json .Host.CgroupControllers}}", check=False)
-        controllers = _json_or(result.stdout if result.returncode == 0 else "", None)
+        controllers = _json_or_none(result.stdout if result.returncode == 0 else "")
         if not isinstance(controllers, list):
             return None
         keys = {"pids": "pids", "memory": "memory", "cpus": "cpu"}
@@ -205,11 +205,12 @@ class Engine:
         return None
 
 
-def _json_or(text: str, default: Any) -> Any:
+def _json_or_none(text: str) -> object:
+    """The parsed JSON, for the caller to check the shape of; None if it is not JSON."""
     try:
         return json.loads(text)
     except ValueError:
-        return default
+        return None
 
 
 def tar_archive(files: Mapping[str, str], *, uid: int, gid: int, mode: int = 0o600) -> bytes:

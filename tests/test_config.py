@@ -317,7 +317,7 @@ def test_resource_limits(data: dict[str, Any], workspace: str, expected: dict[st
         ({"cpus": "4"}, "cpus must be a positive number"),
     ],
 )
-def test_resource_errors(resources: Any, message: str) -> None:
+def test_resource_errors(resources: object, message: str) -> None:
     with pytest.raises(SandboxError, match=message):
         parse_user_config({"resources": resources})
     with pytest.raises(SandboxError, match=message):

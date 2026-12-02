@@ -7,7 +7,7 @@ import shlex
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TypeGuard
 
 from .util import SandboxError, config_dir
 
@@ -122,10 +122,10 @@ def _default_harness() -> list[list[str]]:
     return [[command] for command in DEFAULT_HARNESS]
 
 
-def _harness(value: Any, where: str) -> list[list[str]]:
+def _harness(value: object, where: str) -> list[list[str]]:
     """A command line or a list of them, each split like a shell would (no expansion)."""
     lines = [value] if isinstance(value, str) else value
-    if not isinstance(lines, list) or not lines or not all(isinstance(v, str) for v in lines):
+    if not _is_string_list(lines) or not lines:
         raise SandboxError(
             f"{where}: `harness` must be a command line or a non-empty list of command lines."
         )
@@ -157,8 +157,12 @@ def _only(table: dict[str, Any], allowed: set[str], where: str) -> None:
         )
 
 
-def _string_list(value: Any, where: str) -> list[str]:
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+def _is_string_list(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _string_list(value: object, where: str) -> list[str]:
+    if not _is_string_list(value):
         raise SandboxError(f"{where} must be a list of strings.")
     return list(value)
 
@@ -193,7 +197,7 @@ def _secret_settings(
     return patterns, exempt, depth
 
 
-def _workspace_paths(value: Any, where: str) -> list[str]:
+def _workspace_paths(value: object, where: str) -> list[str]:
     """Normalised paths relative to the workspace root, outside `.git` and the config dir."""
     paths: list[str] = []
     for raw in _string_list(value, where):
@@ -494,7 +498,7 @@ def parse_user_config(data: dict[str, Any], where: str = "user config") -> UserC
     return config
 
 
-def _resources(value: Any, where: str) -> dict[str, int | str | float | bool]:
+def _resources(value: object, where: str) -> dict[str, int | str | float | bool]:
     if not isinstance(value, dict):
         raise SandboxError(f"{where} must be a table (or `resources = false` for a workspace).")
     _only(value, set(DEFAULT_RESOURCES), where)
@@ -518,14 +522,14 @@ def _resources(value: Any, where: str) -> dict[str, int | str | float | bool]:
     return limits
 
 
-def _git_mode(value: Any, where: str) -> str:
-    if value not in ("ro", "rw"):
+def _git_mode(value: object, where: str) -> str:
+    if not isinstance(value, str) or value not in ("ro", "rw"):
         raise SandboxError(f'{where}: git must be "ro" or "rw".')
     return value
 
 
-def _state_scope(value: Any, where: str) -> str:
-    if value != "per-workspace" and not (isinstance(value, str) and _VOLUME_NAME.match(value)):
+def _state_scope(value: object, where: str) -> str:
+    if not isinstance(value, str) or (value != "per-workspace" and not _VOLUME_NAME.match(value)):
         raise SandboxError(
             f'{where}: state_volume must be "per-workspace" or a volume name '
             "(lowercase letters, digits, `_`, `.`, `-`)."

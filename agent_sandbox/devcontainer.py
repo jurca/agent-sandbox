@@ -401,7 +401,7 @@ def steps(metadata: list[dict[str, Any]], hook: str) -> list[Step]:
     return found
 
 
-def _valid_command(command: Any) -> TypeGuard[Command]:
+def _valid_command(command: object) -> TypeGuard[Command]:
     if isinstance(command, str):
         return bool(command.strip())
     if isinstance(command, list):

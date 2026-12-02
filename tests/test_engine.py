@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import subprocess
 import tarfile
 
 import pytest
@@ -57,7 +58,7 @@ def _patch_probe(monkeypatch: pytest.MonkeyPatch, outputs: dict[str, str | None]
         engine_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if name in outputs else None
     )
 
-    def run(self: Engine, *args: str, **_kwargs: object):
+    def run(self: Engine, *args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         out = outputs[self.kind]
         return done(args, out or "", 0 if out is not None else 1)
 

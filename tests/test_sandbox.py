@@ -709,7 +709,9 @@ def test_share_workspace_includes_git_only_when_rw(
     git(repo, "worktree", "add", "-q", str(tree))
     calls: list[tuple[Path, tuple[str, ...]]] = []
 
-    def fake_acls(root: Path, uid: int, *, skip: tuple[str, ...] = (".git", ".agent-sandbox")):
+    def fake_acls(
+        root: Path, uid: int, *, skip: tuple[str, ...] = (".git", ".agent-sandbox")
+    ) -> int:
         calls.append((root, tuple(skip)))
         return 0
 

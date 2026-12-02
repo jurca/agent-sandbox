@@ -41,7 +41,7 @@ class FakeEngine(Engine):
     def on(self, prefix: tuple[str, ...], handler: Handler) -> None:
         self.handlers.append((prefix, handler))
 
-    def add(self, kind: str, name: str, labels: dict[str, str], **extra: Any) -> None:
+    def add(self, kind: str, name: str, labels: dict[str, str], **extra: object) -> None:
         info: dict[str, Any] = {"Name": name, **extra}
         if kind in ("container", "image"):
             info.setdefault("Config", {})["Labels"] = labels

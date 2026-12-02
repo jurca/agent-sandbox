@@ -41,7 +41,15 @@ target-version = "py312"
 extend-exclude = [".semgrep/tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+# SLF001 catches `module._private` attribute access, the form that the
+# private-symbol-import semgrep rule cannot see. ANN requires annotations and
+# bans explicit `Any` (ANN401); PGH003 bans `# type: ignore` without a code.
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "SLF", "ANN", "PGH"]
+
+[tool.ruff.lint.per-file-ignores]
+# Like the private-symbol-import semgrep rule: unit tests may reach into the
+# private names of the module they test.
+"tests/**" = ["SLF001"]
 
 [tool.ty.environment]
 python-version = "3.12"

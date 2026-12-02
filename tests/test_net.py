@@ -13,6 +13,7 @@ from agent_sandbox import approval, manage, net, proxyctl
 from agent_sandbox.net import LogTail, Observed, render_bar, set_title
 from agent_sandbox.project import project_for
 from agent_sandbox.proxy import LogEvent
+from agent_sandbox.sandbox import Context
 from agent_sandbox.util import SandboxError
 
 from .fakes import FakeEngine
@@ -131,7 +132,7 @@ def test_append_to_extra_updates_approval(configured: Path) -> None:
     assert path.read_text() == text
 
 
-def running_ctx(configured: Path):
+def running_ctx(configured: Path) -> Context:
     engine = FakeEngine()
     ctx = make_ctx(configured, engine)
     engine.add("container", ctx.project.proxy_container, {}, State={"Status": "running"})

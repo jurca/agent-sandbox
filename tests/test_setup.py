@@ -14,6 +14,7 @@ from agent_sandbox.config import ProjectConfig
 from agent_sandbox.devcontainer import Step
 from agent_sandbox.net import Observed
 from agent_sandbox.project import LABEL_HOME, LABEL_WORKSPACE
+from agent_sandbox.sandbox import Context
 from agent_sandbox.util import SandboxError
 
 from .fakes import FakeEngine
@@ -67,7 +68,7 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     events: list[str] = []
 
     @contextlib.contextmanager
-    def fake_network(ctx: Any) -> Generator[Observed]:
+    def fake_network(ctx: Context) -> Generator[Observed]:
         events.append("open")
         yield Observed([], False)
         events.append("close")
@@ -76,7 +77,7 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return events
 
 
-def container(engine: FakeEngine, ctx: Any, *, cid: str = "c1", started: str = "t1",
+def container(engine: FakeEngine, ctx: Context, *, cid: str = "c1", started: str = "t1",
               metadata: list[dict[str, Any]] | None = None) -> None:  # fmt: skip
     labels = {LABEL_WORKSPACE: str(ctx.project.root), LABEL_HOME: "/home/dev"}
     if metadata is not None:
@@ -88,10 +89,21 @@ def container(engine: FakeEngine, ctx: Any, *, cid: str = "c1", started: str = "
     engine.objects[("container", ctx.project.workspace_container)]["Config"]["Env"] = ["PATH=/bin"]
 
 
-def plain_ctx(repo: Path, **config: Any) -> tuple[Any, FakeEngine]:
+def plain_ctx(
+    repo: Path,
+    *,
+    devcontainer: str | None = None,
+    setup_create: list[str] | None = None,
+    setup_start: list[str] | None = None,
+) -> tuple[Context, FakeEngine]:
     engine = FakeEngine()
-    ctx = make_ctx(repo, engine, config=ProjectConfig(image=IMAGE, **config))
-    return ctx, engine
+    config = ProjectConfig(
+        image=IMAGE,
+        devcontainer=devcontainer,
+        setup_create=setup_create or [],
+        setup_start=setup_start or [],
+    )
+    return make_ctx(repo, engine, config=config), engine
 
 
 def test_plan_orders_config_then_features_then_devcontainer(repo: Path) -> None:
