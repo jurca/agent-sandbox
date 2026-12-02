@@ -52,7 +52,7 @@ from .sandbox import (
     shared_trees,
     spec_hash,
 )
-from .util import SandboxError, confirm, eprint, format_duration, is_tty, state_dir
+from .util import SandboxError, confirm, eprint, format_duration, is_tty
 
 # --- init and clone ---------------------------------------------------------------------
 
@@ -219,7 +219,7 @@ def find_workspace(name: str, workspaces: list[Workspace]) -> Workspace:
 def remove_workspace(ws: Workspace, *, state: bool) -> list[str]:
     removed = remove_by_id(ws.engine, ws.id, state=state)
     if state:
-        shutil.rmtree(state_dir() / "approved" / ws.id, ignore_errors=True)
+        approval.forget(ws.id)
     return removed
 
 

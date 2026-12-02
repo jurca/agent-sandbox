@@ -24,8 +24,8 @@ from .util import SandboxError, confirm, eprint, is_tty, state_dir
 _SNAPSHOTS = {PROJECT_DIR: "agent-sandbox", DEVCONTAINER_DIR: "devcontainer"}
 
 
-def _approved_dir(project: Project) -> Path:
-    return state_dir() / "approved" / project.id
+def _approved_dir(project_id: str) -> Path:
+    return state_dir() / "approved" / project_id
 
 
 def tree_files(root: Path) -> dict[str, bytes]:
@@ -68,7 +68,7 @@ def approved_trees(project: Project) -> list[str]:
 
 
 def _snapshot(project: Project, tree: str) -> dict[str, bytes]:
-    approved = _approved_dir(project)
+    approved = _approved_dir(project.id)
     snapshot = approved / _SNAPSHOTS[tree]
     if snapshot.is_dir():
         return tree_files(snapshot)
@@ -111,7 +111,7 @@ def pending_diff(project: Project) -> str:
 
 def record(project: Project) -> None:
     """Remember the current files as approved."""
-    approved = _approved_dir(project)
+    approved = _approved_dir(project.id)
     if approved.exists():
         shutil.rmtree(approved)
     approved.mkdir(parents=True, mode=0o700)
@@ -122,6 +122,10 @@ def record(project: Project) -> None:
             path = target / rel
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             path.write_bytes(data)
+
+
+def forget(project_id: str) -> None:
+    shutil.rmtree(_approved_dir(project_id), ignore_errors=True)
 
 
 def is_approved(project: Project) -> bool:
