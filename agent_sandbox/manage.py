@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import approval, proxyctl, secretfiles, setup, templates
+from . import approval, proxyctl, secretfiles, setup, templates, trust
 from .config import (
     ALLOW_BASE_FILE,
     ALLOW_EXTRA_FILE,
@@ -512,6 +512,7 @@ def doctor(ctx: Context) -> int:
         proxy_uid == str(PROXY_UID) and not proxy_mounts,
         f"the proxy runs unprivileged (uid {proxy_uid or '?'}) and has no host mounts",
     )
+    report(*proxy_ca_trusted(ctx))
     probe = engine.run(
         "exec",
         "--user",
@@ -546,6 +547,21 @@ def doctor(ctx: Context) -> int:
             report(False, f"a socket is mounted into the sandbox: {source}")
     print(f"\n{'No problems found.' if not problems else f'{problems} problem(s) found.'}")
     return 1 if problems else 0
+
+
+def proxy_ca_trusted(ctx: Context) -> tuple[bool, str]:
+    """Whether the workspace's CA bundle has the certificate of the running proxy's CA."""
+    engine, project = ctx.engine, ctx.project
+    try:
+        proxy_ca = trust.certificates(proxyctl.read_proxy_ca(engine, project))
+    except SandboxError as exc:
+        return False, f"the proxy's CA cannot be read ({exc})"
+    bundle = engine.run("exec", project.workspace_container, "cat", trust.BUNDLE, check=False)
+    ok = bool(proxy_ca) and proxy_ca[0] in trust.certificates(bundle.stdout)
+    return ok, (
+        f"the sandbox's CA bundle ({trust.BUNDLE}) trusts the proxy's current CA"
+        + ("" if ok else "; restart the sandbox: `agent-sandbox stop`, `agent-sandbox`")
+    )
 
 
 # --- repair -----------------------------------------------------------------------------

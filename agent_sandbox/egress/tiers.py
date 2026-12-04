@@ -3,7 +3,8 @@
 The CLI pushes into PROXY_DIR (with `cp`, owned by the proxy user): `base.json` and
 `net.json` (one `Policy` each), `deadline` (epoch seconds; the net tier is active until then)
 and `reload` (a nonce; a new value makes the policies be read again). The proxy reports
-"<tier> <nonce>" in `state` once it applies them. Standard library only.
+"<tier> <nonce>" in `state` once it applies them; by then `ca.pem` holds the certificate of
+this run's CA. Standard library only.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from .policy import Policy
 PROXY_DIR = "/var/lib/asb"
 PROXY_PORT = 8888
 PROXY_UID = 65534  # nobody
+CA_FILE = "ca.pem"
 DIRECT_PORT = 8889  # the direct egress helper, on the proxy container's loopback only
 
 

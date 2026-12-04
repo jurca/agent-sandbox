@@ -144,6 +144,41 @@ def test_tar_archive_sets_owner_and_mode() -> None:
         assert handle is not None and handle.read() == b"x\n"
 
 
+def _tar(name: str, *, data: bytes = b"", link: str | None = None) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        info = tarfile.TarInfo(name)
+        if link is not None:
+            info.type, info.linkname = tarfile.SYMTYPE, link
+            tar.addfile(info)
+        else:
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def test_read_file_follows_symlinks(monkeypatch: pytest.MonkeyPatch) -> None:
+    tree = {
+        "/etc/ssl/cert.pem": _tar("cert.pem", link="certs/bundle.crt"),
+        "/etc/ssl/certs/bundle.crt": _tar("bundle.crt", link="../../pki/tls.pem"),
+        "/etc/pki/tls.pem": _tar("tls.pem", data=b"PEM"),
+        "/loop": _tar("loop", link="/loop"),
+    }
+
+    def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+        assert cmd[:2] == ["docker", "cp"] and cmd[3] == "-"
+        path = cmd[2].partition(":")[2]
+        if path not in tree:
+            return subprocess.CompletedProcess(cmd, 1, b"", b"no such file")
+        return subprocess.CompletedProcess(cmd, 0, tree[path], b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    engine = Engine("docker", rootless=True)
+    assert engine.read_file("ws", "/etc/ssl/cert.pem") == b"PEM"
+    assert engine.read_file("ws", "/missing") is None
+    assert engine.read_file("ws", "/loop") is None
+
+
 @pytest.mark.parametrize(
     ("kind", "output", "code", "expected"),
     [

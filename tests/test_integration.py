@@ -596,6 +596,39 @@ def test_base_tier_allows_only_the_base_list(env: Env, workspace: Path) -> None:
     assert direct == "closed\n"
 
 
+TLS_PROBE = r"""
+for host; do
+  issuer=$(curl -sS -v -o /dev/null "https://$host" 2>&1 | sed -n 's/^\*  *issuer: //p')
+  echo "$host ${issuer:-failed}"
+done
+python3 -c 'import urllib.request as u; print("python", u.urlopen("https://example.com").status)'
+"""
+
+
+def test_https_is_decrypted_with_a_ca_the_sandbox_trusts(env: Env, scratch: Path) -> None:
+    with (scratch / ".agent-sandbox" / "allow.base").open("a") as handle:
+        handle.write("example.com\nexample.org\n")
+    append_config(scratch, '[tls]\npassthrough = ["example.org"]\n')
+    approve(env, scratch)
+
+    def issuers() -> dict[str, str]:
+        out = sh(env, scratch, TLS_PROBE, "example.com", "example.org")
+        return dict(line.split(" ", 1) for line in out.splitlines())
+
+    def bundle() -> str:
+        return sh(env, scratch, "cat /etc/agent-sandbox/ca-bundle.pem")
+
+    first = issuers()
+    assert "agent-sandbox proxy CA" in first["example.com"], first
+    assert first["example.org"] != "failed" and "agent-sandbox" not in first["example.org"], first
+    assert first["python"] == "200"
+    before = bundle()
+    ok(env, scratch, "stop")
+    second = issuers()  # a new proxy run, a new CA, and the bundle follows
+    assert "agent-sandbox proxy CA" in second["example.com"] and second["python"] == "200"
+    assert bundle() != before
+
+
 def test_net_session_opens_and_expires(env: Env, workspace: Path) -> None:
     proc = subprocess.Popen(
         [LAUNCHER, "net", "12s", "--allow", "example.com"],

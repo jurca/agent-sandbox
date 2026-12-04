@@ -27,8 +27,9 @@ PRIVATE_CIDRS = (
     "0.0.0.0/8",
 )
 
-Outcome = Literal["allowed", "refused", "denied", "internal", "port"]
-OUTCOMES: tuple[Outcome, ...] = ("allowed", "refused", "denied", "internal", "port")
+# "untrusted": a client refused the proxy's certificate (reported after "allowed").
+Outcome = Literal["allowed", "refused", "denied", "internal", "port", "untrusted"]
+OUTCOMES: tuple[Outcome, ...] = ("allowed", "refused", "denied", "internal", "port", "untrusted")
 EVENT_PREFIX = "agent-sandbox-event "
 
 
@@ -141,6 +142,8 @@ class Policy:
     upstream: Upstream | None = None  # None: every host is reached directly
     connect_ports: tuple[int, ...] = (443,)
     clients: str | None = None  # the network allowed to use the proxy (None: any)
+    passthrough: tuple[str, ...] = ()  # hosts whose TLS is tunnelled as it is, not decrypted
+    trusted_cas: str = ""  # PEM certificates trusted for servers, besides the public roots
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1) + "\n"
@@ -159,6 +162,8 @@ class Policy:
                 upstream=None if upstream is None else Upstream(**upstream),
                 connect_ports=tuple(int(port) for port in data["connect_ports"]),
                 clients=None if data["clients"] is None else str(data["clients"]),
+                passthrough=tuple(_strings(data["passthrough"])),
+                trusted_cas=_string(data["trusted_cas"]),
             )
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"not a complete policy: {exc}") from exc
@@ -167,6 +172,12 @@ class Policy:
 def _strings(value: object) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise TypeError("expected a list of strings")
+    return value
+
+
+def _string(value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError("expected a string")
     return value
 
 
@@ -201,6 +212,11 @@ def decide(policy: Policy, host: str, port: int, *, connect: bool) -> Verdict:
         return Verdict("refused")
     direct = policy.upstream is None or any(overlaps(host, spec) for spec in policy.no_proxy)
     return Verdict("allowed", None if direct else policy.upstream)
+
+
+def passed_through(policy: Policy, host: str) -> bool:
+    """Whether a tunnel to `host` keeps its TLS (the client talks to the server itself)."""
+    return host_allowed(policy.passthrough, normalize_host(host))
 
 
 def client_allowed(policy: Policy, address: str) -> bool:

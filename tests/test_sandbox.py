@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_sandbox import manage, sandbox, util
+from agent_sandbox import manage, sandbox, trust, util
 from agent_sandbox.config import (
     DEFAULT_ISOLATED,
     DEFAULT_PROTECTED,
@@ -77,6 +77,7 @@ def test_plan_for_plain_clone(configured: Path) -> None:
         BindMount(f"{ws}/.agent-sandbox", f"{ws}/.agent-sandbox", readonly=True),
         *(BindMount(f"{ws}/{rel}", f"{ws}/{rel}") for rel in (".claude", ".agents", ".vscode",
                                                                 ".idea", ".devcontainer")),
+        BindMount(str(trust.host_dir(project_for(configured))), "/etc/agent-sandbox"),
     ]  # fmt: skip
     p = project_for(configured)
     assert plan.volumes == [
@@ -247,7 +248,8 @@ def test_resource_limits_are_applied_and_part_of_the_spec(
     monkeypatch.setattr(sandbox, "ensure_user_image", lambda *a, **k: fake_image())
     monkeypatch.setattr(sandbox, "ensure_proxy_image", lambda *a, **k: "proxy:1")
     monkeypatch.setattr(sandbox, "apply_acls", lambda root, uid, **k: 0)
-    monkeypatch.setattr(sandbox, "start_proxy", lambda ctx: None)
+    monkeypatch.setattr(sandbox, "start_proxy", lambda ctx, settings: False)
+    monkeypatch.setattr(sandbox.trust, "update", lambda *a, **k: False)
     engine = FakeEngine()
     engine.on(("info",), lambda args: '{"PidsLimit":true,"MemoryLimit":true,"CpuCfsQuota":true}')
     ctx = _with_limits(configured, engine, {"memory": "8g"})
@@ -334,6 +336,8 @@ def test_exec_env(configured: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "http_proxy=http://proxy:8888" in pairs
     assert "GIT_CONFIG_KEY_0=safe.directory" in pairs and "GIT_OPTIONAL_LOCKS=0" in pairs
     assert "AGENT_SANDBOX=1" in pairs
+    assert "SSL_CERT_FILE=/etc/agent-sandbox/ca-bundle.pem" in pairs
+    assert "NODE_EXTRA_CA_CERTS=/etc/agent-sandbox/ca-bundle.pem" in pairs
     assert "TERM" in pairs and "TZ" not in pairs
     assert "CLAUDE_CONFIG_DIR=/home/dev/.claude" in pairs
     assert not any("corp" in p for p in pairs)
@@ -557,7 +561,8 @@ def test_create_rolls_back_on_failure(configured: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(sandbox, "ensure_user_image", lambda *a, **k: fake_image())
     monkeypatch.setattr(sandbox, "ensure_proxy_image", lambda *a, **k: "proxy:1")
     monkeypatch.setattr(sandbox, "apply_acls", lambda root, uid, **k: 0)
-    monkeypatch.setattr(sandbox, "start_proxy", lambda ctx: None)
+    monkeypatch.setattr(sandbox, "start_proxy", lambda ctx, settings: False)
+    monkeypatch.setattr(sandbox.trust, "update", lambda *a, **k: False)
     engine.on(("create", "--name", ctx.project.workspace_container), lambda args: 1)
     with pytest.raises(EngineError):
         sandbox.create_sandbox(ctx)
@@ -584,7 +589,8 @@ def test_create_arguments(configured: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(sandbox, "ensure_user_image", lambda *a, **k: fake_image())
     monkeypatch.setattr(sandbox, "ensure_proxy_image", lambda *a, **k: "proxy:1")
     monkeypatch.setattr(sandbox, "apply_acls", lambda root, uid, **k: acl_calls.append(uid) or 0)
-    monkeypatch.setattr(sandbox, "start_proxy", lambda ctx: None)
+    monkeypatch.setattr(sandbox, "start_proxy", lambda ctx, settings: False)
+    monkeypatch.setattr(sandbox.trust, "update", lambda *a, **k: False)
     sandbox.create_sandbox(ctx)
     assert acl_calls == [100999]
     workspace_create = ("create", "--name", ctx.project.workspace_container)
@@ -730,22 +736,27 @@ def test_proxy_is_unprivileged_and_configured_before_start(configured: Path) -> 
     engine = FakeEngine()
     ctx = make_ctx(configured, engine)
     p = ctx.project
-    engine.on(("exec", p.proxy_container, "cat"), lambda args: "base 1\n")
+    # The state the started proxy reports: it applied the nonce pushed before the start.
+    reload = (p.proxy_container, "/var/lib/asb/reload")
+    engine.on(("exec", p.proxy_container, "cat"), lambda args: f"base {engine.files[reload]}")
     engine.add("image", "proxy:1", {})
     engine.objects[("image", "proxy:1")]["Config"] = {"Volumes": {"/home/mitmproxy/.mitmproxy": {}}}
     assert sandbox.ensure_proxy_container(ctx, "proxy:1")
-    sandbox.start_proxy(ctx)
+    assert sandbox.start_proxy(ctx, ctx.proxy_settings)
     create = next(c for c in engine.calls if c[:3] == ("create", "--name", p.proxy_container))
     joined = " ".join(create)
     assert "--user 65534:65534" in joined and "--cap-drop ALL" in joined
     assert "--cap-add" not in joined and "--mount" not in joined and "--volume" not in joined
     # The image's VOLUME gets a tmpfs, not an anonymous volume on the host.
     assert "--tmpfs /home/mitmproxy/.mitmproxy:rw,nosuid,nodev,mode=1777" in joined
+    assert "--tmpfs /tmp:rw,nosuid,nodev,mode=1777" in joined  # the CA key lives there
     assert "--security-opt no-new-privileges" in joined and "max-size=10m" in joined
     start = engine.calls.index(("start", p.proxy_container))
     connect = ("network", "connect", "--alias", "proxy", p.network, p.proxy_container)
     push = ("cp", p.proxy_container, "base.json", "net.json")
-    assert engine.calls.index(connect) < engine.calls.index(push) < start
+    nonce_push = ("cp", p.proxy_container, "reload")
+    assert engine.calls.index(connect) < engine.calls.index(push) < engine.calls.index(nonce_push)
+    assert engine.calls.index(nonce_push) < start
 
 
 def test_outdated_proxy_is_replaced(configured: Path) -> None:
@@ -1043,7 +1054,8 @@ def running_sandbox(
     monkeypatch.setattr(sandbox.approval, "ensure_approved", lambda project: None)
     monkeypatch.setattr(sandbox, "ensure_proxy_image", lambda engine, base: "proxy")
     monkeypatch.setattr(sandbox, "ensure_proxy_container", lambda ctx, image: False)
-    monkeypatch.setattr(sandbox, "start_proxy", lambda ctx: None)
+    monkeypatch.setattr(sandbox, "start_proxy", lambda ctx, settings: False)
+    monkeypatch.setattr(sandbox.trust, "update", lambda *a, **k: False)
     return ctx
 
 

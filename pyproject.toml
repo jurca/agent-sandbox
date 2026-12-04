@@ -37,6 +37,8 @@ markers = [
     "rootless_only: integration test skipped on a rootful engine",
     "rootful_only: integration test skipped on a rootless engine",
 ]
+# mitmproxy's test context loads all its addons; ldap3 (proxy auth, unused) warns on import.
+filterwarnings = ["ignore:(tagMap|typeMap) is deprecated:DeprecationWarning:ldap3"]
 
 [tool.ruff]
 line-length = 100
@@ -107,8 +109,10 @@ extend_exclude = ["tools", ".semgrep", "tests"]
 
 [tool.deptry.per_rule_ignores]
 # agent_sandbox/egress/addon.py runs only in the proxy container, whose base image provides
-# mitmproxy; the CLI never imports it. The dev dependency is for its tests and type checks.
+# mitmproxy (and certifi, which mitmproxy depends on); the CLI never imports it. The dev
+# dependency is for its tests and type checks.
 DEP004 = ["mitmproxy"]
+DEP003 = ["certifi"]
 
 [tool.vulture]
 # The hook passes no filenames, so the paths to analyze live here.

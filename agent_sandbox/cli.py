@@ -137,6 +137,9 @@ Everything else in {PROJECT_DIR}/ is approved as well (a Dockerfile may copy it)
                    (default: docker.io/mitmproxy/mitmproxy:12)
   [proxy] connect_ports
                    ports the proxy opens HTTPS (CONNECT) tunnels to (default: [443])
+  [tls] passthrough
+                   hosts whose HTTPS the proxy does not decrypt (allowlist syntax), for
+                   clients that cannot trust its CA; see `agent-sandbox help network`
   [setup] create   shell commands run once per container before the first harness start,
                    with allow.extra reachable (e.g. "uv sync", "pre-commit install-hooks")
   [setup] start    shell commands run once per container start (base allowlist only)
@@ -160,6 +163,9 @@ User-level configuration: ~/.config/agent-sandbox/config.toml (never in the repo
                                              `resources = false` in [workspaces."..."] all;
                                              a change asks for `recreate`
   [proxy] base_image = "..."
+  [tls] ca_files = ["~/corp-root.pem"]       CA certificates the proxy trusts for servers
+                                             (and the sandbox, for pass-through hosts)
+  [tls] passthrough = ["mtls.example.com"]   added to the project's list
   devcontainer_cli = ["devcontainer"]        how to run the devcontainers CLI, for example
                                              ["npx", "@devcontainers/cli"]
 
@@ -218,8 +224,12 @@ NETWORK
 
 The workspace container is attached only to an internal network, so it cannot reach anything
 directly. HTTP_PROXY/HTTPS_PROXY point at a mitmproxy container ("proxy") that is also on the
-default network. It decrypts nothing: it decides by host name and port. The proxy runs
-whenever the sandbox runs and enforces two tiers:
+default network. It decides by host name and port, and decrypts HTTPS with a CA it creates at
+every start: the sandbox trusts it through /etc/agent-sandbox/ca-bundle.pem, which
+SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE and similar variables point at. A client
+with a trust store of its own (Java, certificate pinning, client certificates) fails; list its
+hosts in [tls] passthrough to keep their TLS end to end. The proxy runs whenever the sandbox
+runs and enforces two tiers:
 
   base   allow.base only (model APIs and login)
   net    allow.base + allow.extra + --allow hosts, for a limited time

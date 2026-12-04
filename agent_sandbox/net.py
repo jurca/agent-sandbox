@@ -156,6 +156,11 @@ class Observed:
                 message = f"blocked (internal): {host}"
             case "port":
                 message = f"blocked (port {event.port}): {host}"
+            case "untrusted":
+                message = (
+                    f"TLS refused by the client: {host} (it does not use the sandbox's CA "
+                    "bundle; see [tls] passthrough)"
+                )
         key = (event.outcome, host)
         if key in self.reported:
             return None
@@ -259,7 +264,12 @@ def run_net(
         session.hosts = proxy.merge_entries(session.hosts, hosts)
         subnet = ctx.engine.network_subnet(project.network)
         entries = proxyctl.write_net_tier(
-            ctx.engine, project, ctx.config, subnet, session.hosts, allow_all=session.allow_all
+            ctx.engine,
+            project,
+            ctx.proxy_settings,
+            subnet,
+            session.hosts,
+            allow_all=session.allow_all,
         )
         _save_session(ctx, session)
         deadline = (active or now) + duration
@@ -291,7 +301,7 @@ def setup_network(ctx: Context) -> Generator[Observed]:
         if proxyctl.active_deadline(project) is None:
             subnet = engine.network_subnet(project.network)
             entries = proxyctl.write_net_tier(
-                engine, project, ctx.config, subnet, [], allow_all=False
+                engine, project, ctx.proxy_settings, subnet, [], allow_all=False
             )
             _save_session(ctx, NetSession())
             lease = float(int(time.time()) + SETUP_LEASE)  # stored in whole seconds

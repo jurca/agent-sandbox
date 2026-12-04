@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import cast
 
+import certifi
 import pytest
-from mitmproxy import connection, http
+from mitmproxy import connection, http, options, tls
+from mitmproxy.proxy.context import Context
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
-from mitmproxy.test import tflow, tutils
+from mitmproxy.test import taddons, tflow, tutils
 
 from agent_sandbox.egress import Event, Policy, Upstream
 from agent_sandbox.egress.addon import DIRECT, Direct, Gate
@@ -155,6 +158,53 @@ def test_the_policy_follows_the_tier_files(tmp_path: Path) -> None:
     assert (tmp_path / "state").read_text() == "base 7\n"
 
 
+def tunnel_context(host: str) -> Context:
+    context = Context(tflow.tclient_conn(), options.Options())
+    context.server = connection.Server(address=(host, 443))
+    return context
+
+
+def test_pass_through_hosts_are_not_decrypted(tmp_path: Path) -> None:
+    gate = make_gate(
+        tmp_path, Policy(allowlist=(".example.com",), passthrough=("mtls.example.com",))
+    )
+    for host, ignored in [("mtls.example.com", True), ("www.example.com", False)]:
+        data = tls.ClientHelloData(tunnel_context(host), cast(tls.ClientHello, None))
+        gate.tls_clienthello(data)
+        assert data.ignore_connection is ignored
+
+
+def test_clients_refusing_our_certificate_are_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gate = make_gate(tmp_path, Policy())
+    for error in ("The client does not trust the proxy's certificate for a.com:443 (unknown ca)",
+                  "connection closed early"):  # fmt: skip
+        context = tunnel_context("a.com")
+        context.client.error = error
+        gate.tls_failed_client(tls.TlsData(context.client, context))
+    assert events(capsys) == [Event("a.com", 443, "untrusted").line()]
+
+
+def test_servers_are_verified_with_the_trusted_cas(tmp_path: Path) -> None:
+    gate = make_gate(tmp_path, None)
+    with taddons.context(gate) as context:
+        context.options.update(confdir=str(tmp_path))
+        (tmp_path / "base.json").write_text(Policy(trusted_cas="CORP PEM\n").to_json())
+        gate._refresh()
+        first = context.options.ssl_verify_upstream_trusted_ca
+        assert first is not None
+        assert Path(first).read_text() == Path(certifi.where()).read_text() + "\nCORP PEM\n"
+        (tmp_path / "base.json").write_text(Policy(trusted_cas="OTHER\n").to_json())
+        (tmp_path / "reload").write_text("2\n")
+        gate._refresh()
+        assert context.options.ssl_verify_upstream_trusted_ca not in (None, first)
+        (tmp_path / "base.json").write_text(Policy().to_json())
+        (tmp_path / "reload").write_text("3\n")
+        gate._refresh()
+        assert context.options.ssl_verify_upstream_trusted_ca is None
+
+
 # --- the direct helper ------------------------------------------------------------------
 
 
@@ -182,3 +232,13 @@ def test_direct_serves_only_loopback_clients() -> None:
     outside.peername = ("172.18.0.3", 40000)
     Direct().client_connected(outside)
     assert outside.error
+
+
+def test_bodies_are_streamed_not_buffered(tmp_path: Path) -> None:
+    gate = make_gate(tmp_path, Policy(allowlist=("a.com",)))
+    for addon in (gate, Direct()):
+        for flow in (tflow.tflow(resp=True), plain_flow("a.com")):
+            flow.response = flow.response or tutils.tresp()
+            addon.requestheaders(flow)
+            addon.responseheaders(flow)
+            assert flow.request.stream is True and flow.response.stream is True

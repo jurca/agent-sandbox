@@ -16,7 +16,7 @@ from agent_sandbox.egress import (
     overlaps,
     parse_event,
 )
-from agent_sandbox.egress.policy import client_allowed
+from agent_sandbox.egress.policy import client_allowed, passed_through
 from agent_sandbox.egress.tiers import Tiers, wanted_tier
 
 # --- host specs -------------------------------------------------------------------------
@@ -181,6 +181,14 @@ def test_denylist_wins_in_every_mode() -> None:
         assert route(policy, "www.example.com") == "upstream"
 
 
+def test_passed_through() -> None:
+    policy = Policy(passthrough=(".bank.example", "10.1.2.3"))
+    assert passed_through(policy, "WWW.bank.example.")
+    assert passed_through(policy, "167838211")  # 10.1.2.3
+    assert not passed_through(policy, "bank.example.com")
+    assert not passed_through(Policy(), "bank.example")
+
+
 def test_client_allowed() -> None:
     policy = Policy(clients="172.18.0.0/16")
     assert client_allowed(policy, "172.18.0.5")
@@ -201,6 +209,8 @@ def test_policy_json_round_trip() -> None:
         upstream=Upstream("https", "p", 443, "u", "p w"),
         connect_ports=(443, 8443),
         clients="172.18.0.0/16",
+        passthrough=(".bank.example",),
+        trusted_cas="-----BEGIN CERTIFICATE-----\n",
     )
     assert Policy.from_json(policy.to_json()) == policy
     assert Policy.from_json(Policy().to_json()) == Policy()
@@ -223,8 +233,9 @@ def test_upstream_authorization() -> None:
 
 
 def test_events() -> None:
-    event = Event("example.com", 443, "refused")
-    assert parse_event(f"2026-12-04T10:00:00Z {event.line()}\n") == event
+    for outcome in ("refused", "untrusted"):
+        event = Event("example.com", 443, outcome)
+        assert parse_event(f"2026-12-04T10:00:00Z {event.line()}\n") == event
     assert parse_event("[10:00:00.000] a mitmproxy warning") is None
     assert parse_event("agent-sandbox-event {not json") is None
     assert parse_event('agent-sandbox-event {"host": "a", "port": 1, "outcome": "odd"}') is None

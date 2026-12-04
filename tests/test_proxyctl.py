@@ -6,15 +6,15 @@ from pathlib import Path
 import pytest
 
 from agent_sandbox import manage, proxyctl
-from agent_sandbox.config import ProjectConfig
 from agent_sandbox.egress import Policy, Upstream
 from agent_sandbox.project import Project, project_for
+from agent_sandbox.proxy import ProxySettings
 from agent_sandbox.util import SandboxError
 
 from .fakes import FakeEngine, done
 from .test_sandbox import IMAGE
 
-CONFIG = ProjectConfig()
+CONFIG = ProxySettings()
 
 
 @pytest.fixture
@@ -49,11 +49,14 @@ def test_base_tier_is_pushed_with_a_copy_as_net_tier(
     assert not any("user:secret" in p.read_text() for p in isolated_dirs.rglob("*") if p.is_file())
 
 
-def test_connect_ports_come_from_the_project_config(project: Project) -> None:
+def test_settings_go_into_every_tier(project: Project) -> None:
     engine = FakeEngine()
-    config = ProjectConfig(proxy_connect_ports=(443, 8443))
-    proxyctl.write_base_tier(engine, project, config, None)
-    assert policy(engine, project, "base").connect_ports == (443, 8443)
+    settings = ProxySettings((443, 8443), passthrough=(".bank.example",), trusted_cas="PEM")
+    proxyctl.write_base_tier(engine, project, settings, None)
+    for tier in ("base", "net"):
+        assert policy(engine, project, tier).connect_ports == (443, 8443)
+        assert policy(engine, project, tier).passthrough == (".bank.example",)
+        assert policy(engine, project, tier).trusted_cas == "PEM"
 
 
 def test_no_proxy_star_means_no_upstream(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,3 +163,26 @@ def test_status_and_reload(project: Project) -> None:
     engine.on(("exec", project.proxy_container, "cat"), lambda args: done(args, "", 1))
     assert proxyctl.proxy_status(engine, project) is None
     assert not proxyctl.request_reload(engine, project, timeout=0.4)
+
+
+def test_start_waits_for_this_runs_state(project: Project) -> None:
+    engine = FakeEngine()
+    state = {"text": "base 1\n"}  # left by the previous run
+    engine.on(("exec", project.proxy_container, "cat"), lambda args: state["text"])
+
+    def start(args: tuple[str, ...]) -> str:
+        state["text"] = f"base {pushed(engine, project, 'reload')}"
+        return ""
+
+    engine.on(("start", project.proxy_container), start)
+    proxyctl.start_and_wait(engine, project, timeout=2)
+    engine.on(("start", project.proxy_container), lambda args: "")
+    with pytest.raises(SandboxError, match="did not become ready"):
+        proxyctl.start_and_wait(engine, project, timeout=0.4)
+
+
+def test_read_proxy_ca(project: Project) -> None:
+    engine = FakeEngine()
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    engine.on(("exec", project.proxy_container, "cat", "/var/lib/asb/ca.pem"), lambda args: pem)
+    assert proxyctl.read_proxy_ca(engine, project) == pem

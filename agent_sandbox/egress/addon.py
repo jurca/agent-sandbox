@@ -5,21 +5,25 @@ tier's policy and picks the route, either the host's proxy or the `Direct` helpe
 helper is a second mitmproxy on the container's loopback, because mitmproxy cannot send one
 tunnel directly and the next through an upstream proxy from the same listener.
 
-Nothing is decrypted yet: every tunnel is passed through as it is.
+The gate decrypts every tunnel (the workspace trusts its CA), except for the hosts of the
+policy's pass-through list. It verifies servers with the public roots and the policy's
+trusted CAs.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import socket
 from pathlib import Path
 
-from mitmproxy import connection, http
+import certifi
+from mitmproxy import connection, ctx, http, tls
 from mitmproxy.net.server_spec import ServerSpec
 from mitmproxy.proxy import server_hooks
 
-from .policy import Event, Upstream, client_allowed, decide, normalize_host
+from .policy import Event, Upstream, client_allowed, decide, normalize_host, passed_through
 from .tiers import DIRECT_PORT, PROXY_DIR, Tiers
 
 POLL_SECONDS = 0.5
@@ -34,6 +38,18 @@ REASONS = {
 }
 
 
+def stream_request(flow: http.HTTPFlow) -> None:
+    """Pass the body on chunk by chunk as it arrives: mitmproxy would otherwise hold it until
+    it is complete, which stalls streamed responses (server-sent events of model APIs, long
+    polls, downloads). The policy only looks at the request line and headers."""
+    flow.request.stream = True
+
+
+def stream_response(flow: http.HTTPFlow) -> None:
+    assert flow.response
+    flow.response.stream = True
+
+
 def _via(upstream: Upstream | None) -> ServerSpec:
     if upstream is None:
         return DIRECT
@@ -44,18 +60,37 @@ class Gate:
     def __init__(self, directory: Path = Path(PROXY_DIR)) -> None:
         self.tiers = Tiers(directory)
         self._task: asyncio.Task[None] | None = None
+        self._trusted = ""
 
     # --- tiers ---
 
     def running(self) -> None:
         self.tiers.start()
-        self.tiers.refresh()
+        self._refresh()
         self._task = asyncio.get_running_loop().create_task(self._poll())
 
     async def _poll(self) -> None:
         while True:
             await asyncio.sleep(POLL_SECONDS)
-            self.tiers.refresh()
+            self._refresh()
+
+    def _refresh(self) -> None:
+        if self.tiers.refresh():
+            self._trust(self.tiers.policy.trusted_cas if self.tiers.policy else "")
+
+    def _trust(self, pem: str) -> None:
+        """Verify servers with the public roots plus `pem` (mitmproxy reads one file)."""
+        if pem == self._trusted:
+            return
+        self._trusted = pem
+        path: str | None = None
+        if pem:
+            digest = hashlib.sha256(pem.encode()).hexdigest()[:16]
+            # A new name per content: mitmproxy caches TLS contexts by file name.
+            bundle = Path(ctx.options.confdir).expanduser() / f"trusted-{digest}.pem"
+            bundle.write_text(Path(certifi.where()).read_text() + "\n" + pem)
+            path = str(bundle)
+        ctx.options.update(ssl_verify_upstream_trusted_ca=path)
 
     def done(self) -> None:
         if self._task is not None:
@@ -77,12 +112,16 @@ class Gate:
         self._route(flow, connect=True)
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
+        stream_request(flow)
         if flow.request.scheme != "http":
             return  # inside a tunnel: decided at its CONNECT
         flow.request.headers.pop("Proxy-Authorization", None)
         upstream = self._route(flow, connect=False)
         if upstream is not None and (auth := upstream.authorization()):
             flow.request.headers["Proxy-Authorization"] = auth
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        stream_response(flow)
 
     def http_connect_upstream(self, flow: http.HTTPFlow) -> None:
         """The CONNECT we send to the host's proxy (not to the direct helper)."""
@@ -92,6 +131,19 @@ class Gate:
             return
         if auth := upstream.authorization():
             flow.request.headers["Proxy-Authorization"] = auth
+
+    def tls_clienthello(self, data: tls.ClientHelloData) -> None:
+        """Decrypt, unless the tunnel's host is on the pass-through list."""
+        policy, address = self.tiers.policy, data.context.server.address
+        if policy is not None and address is not None and passed_through(policy, address[0]):
+            data.ignore_connection = True
+
+    def tls_failed_client(self, data: tls.TlsData) -> None:
+        """Report clients that refuse our certificate: they need the workspace's CA bundle
+        (or the host goes on the pass-through list)."""
+        address = data.context.server.address
+        if address is not None and "trust" in (data.conn.error or ""):
+            print(Event(normalize_host(address[0]), address[1], "untrusted").line(), flush=True)
 
     def _route(self, flow: http.HTTPFlow, *, connect: bool) -> Upstream | None:
         """Decide; refuse the flow, or send it on its route. Returns the upstream used."""
@@ -123,6 +175,13 @@ class Direct:
     """The direct egress helper. It only takes connections the gate already allowed, but it
     must not let a name that resolves to loopback (`localtest.me`) reach the container's own
     listeners: this one enforces nothing, so tunnelling into it would bypass the gate."""
+
+    def requestheaders(self, flow: http.HTTPFlow) -> None:
+        """Plain HTTP, which the gate forwards to it as to a proxy, streams here too."""
+        stream_request(flow)
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        stream_response(flow)
 
     def client_connected(self, client: connection.Client) -> None:
         if not ipaddress.ip_address(client.peername[0].split("%", 1)[0]).is_loopback:

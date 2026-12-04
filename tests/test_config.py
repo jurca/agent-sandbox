@@ -124,6 +124,9 @@ def test_full_project_config() -> None:
         ({"image": "i", "state": {"dirs": []}}, "unknown key"),
         ({"image": "i", "proxy": {"base_image": ""}}, "base_image"),
         ({"image": "i", "proxy": {"image": "x"}}, "unknown key"),
+        ({"image": "i", "tls": {"passthrough": ["*.bank.example"]}}, "wildcards"),
+        ({"image": "i", "tls": {"passthrough": "bank.example"}}, "list of strings"),
+        ({"image": "i", "tls": {"ca_files": ["/c.pem"]}}, "belongs in the user config"),
     ],
 )
 def test_project_config_errors(data: dict[str, object], message: str) -> None:
@@ -202,6 +205,24 @@ def test_load_project_config(repo: Path) -> None:
         config.load_project_config(repo)
     (repo / ".agent-sandbox" / "config.toml").write_text('image = "x"\n')
     assert config.load_project_config(repo).image == "x"
+
+
+def test_tls_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", "/home/me")
+    project = parse_project_config(
+        {"image": "i", "tls": {"passthrough": ["mtls.Example", ".x.io"]}}
+    )
+    assert project.tls_passthrough == ["mtls.example", ".x.io"]
+    assert parse_project_config({"image": "i"}).tls_passthrough == []
+    user = parse_user_config(
+        {"tls": {"passthrough": ["10.1.2.3"], "ca_files": ["~/corp.pem", "/etc/corp.pem"]}}
+    )
+    assert user.tls_passthrough == ["10.1.2.3"]
+    assert user.tls_ca_files == ["/home/me/corp.pem", "/etc/corp.pem"]
+    with pytest.raises(SandboxError, match="absolute path"):
+        parse_user_config({"tls": {"ca_files": ["corp.pem"]}})
+    with pytest.raises(SandboxError, match="unknown key"):
+        parse_user_config({"tls": {"trust": []}})
 
 
 def test_user_config_defaults() -> None:

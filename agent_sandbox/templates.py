@@ -67,7 +67,12 @@ paths = [".claude", ".copilot", ".local/share/opencode", ".config/opencode", ".c
 # check_sockets = false
 
 # [proxy]
-# base_image = "docker.ops.corp.example/upstream/alpine:3"
+# base_image = "docker.ops.corp.example/upstream/mitmproxy:12"
+
+# The proxy decrypts HTTPS; clients that cannot trust its CA (certificate pinning, client
+# certificates) need their hosts here, so that their TLS stays end to end.
+# [tls]
+# passthrough = ["mtls.example.com"]
 
 # Commands that prepare the container (see `agent-sandbox help setup`). `create` runs once per
 # container before the first harness start, with the hosts in allow.extra reachable; `start`

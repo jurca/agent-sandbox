@@ -40,6 +40,11 @@ class FakeEngine(Engine):
             self.files[(container, f"{directory}/{name}")] = text
             self.modes[(container, f"{directory}/{name}")] = mode
 
+    def read_file(self, container: str, path: str) -> bytes | None:
+        self.calls.append(("cp", f"{container}:{path}", "-"))
+        text = self.files.get((container, path))
+        return None if text is None else text.encode()
+
     def on(self, prefix: tuple[str, ...], handler: Handler) -> None:
         self.handlers.append((prefix, handler))
 

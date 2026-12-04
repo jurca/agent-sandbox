@@ -1,8 +1,8 @@
 """Entry point of the proxy container: `python3 -m egress` (and `--prepare` at build time).
 
-Runs two mitmdump processes and exits when either does: the direct egress helper on
-loopback, then the gate the sandbox talks to. Standard library only, apart from the
-mitmproxy version check.
+Creates the CA (new at every start; its key stays in the container's memory) and publishes
+its certificate as `ca.pem`, then runs two mitmdump processes and exits when either does: the
+direct egress helper on loopback, then the gate the sandbox talks to.
 """
 
 from __future__ import annotations
@@ -16,13 +16,15 @@ import tempfile
 import time
 from pathlib import Path
 
-from .tiers import DIRECT_PORT, PROXY_DIR, PROXY_PORT, PROXY_UID
+from .tiers import CA_FILE, DIRECT_PORT, PROXY_DIR, PROXY_PORT, PROXY_UID
 
 SUPPORTED_MAJOR = 12
 PACKAGE = Path(__file__).resolve().parent
 MITMDUMP = "import sys; from mitmproxy.tools.main import mitmdump; sys.exit(mitmdump())"
 # mitmdump loads a script as a top-level module, so each addon gets a one-line shim.
 SHIM = "from egress.addon import {name}\naddons = [{name}()]\n"
+CONF_BASENAME = "mitmproxy"  # the file names mitmproxy looks for in its confdir
+CA_NAME = "agent-sandbox proxy CA"
 
 
 def prepare() -> None:
@@ -69,17 +71,27 @@ def wait_for_port(port: int, process: subprocess.Popen[bytes], timeout: float = 
     sys.exit(f"the direct egress helper did not start listening on port {port}")
 
 
+def create_ca(confdir: Path) -> None:
+    """The gate's CA, in the files mitmproxy would otherwise create with its own name."""
+    from mitmproxy.certs import CertStore
+
+    CertStore.create_store(confdir, CONF_BASENAME, 2048, organization=CA_NAME, cn=CA_NAME)
+    published = Path(PROXY_DIR) / CA_FILE
+    temporary = published.with_name(f"{CA_FILE}.tmp")
+    temporary.write_bytes((confdir / f"{CONF_BASENAME}-ca-cert.pem").read_bytes())
+    os.replace(temporary, published)
+
+
 def supervise() -> int:
+    # /tmp is a tmpfs: the CA key is gone with the container's run.
     work = Path(tempfile.mkdtemp(prefix="egress-"))
+    create_ca(work / "gate-conf")
     # Never decrypts: whatever reaches it was allowed by the gate.
     direct = mitmdump(work, "Direct", f"regular@127.0.0.1:{DIRECT_PORT}", "--ignore-hosts", ".*")
     wait_for_port(DIRECT_PORT, direct)
     # Upstream mode, so that every tunnel can be routed; the gate picks the upstream per
     # connection, and this default (the helper) is never used unchanged.
-    gate = mitmdump(
-        work, "Gate", f"upstream:http://127.0.0.1:{DIRECT_PORT}@{PROXY_PORT}",
-        "--ignore-hosts", ".*",
-    )  # fmt: skip
+    gate = mitmdump(work, "Gate", f"upstream:http://127.0.0.1:{DIRECT_PORT}@{PROXY_PORT}")
     children = (direct, gate)
 
     def stop(_signum: int, _frame: object) -> None:

@@ -15,7 +15,7 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from . import approval, devcontainer, harnesses, proxyctl, secretfiles
+from . import approval, devcontainer, harnesses, proxyctl, secretfiles, trust
 from .config import (
     DEFAULT_PROXY_BASE_IMAGE,
     DOCKERFILE,
@@ -58,7 +58,7 @@ from .project import (
     Project,
     git_layout,
 )
-from .proxy import PROXY_ALIAS
+from .proxy import PROXY_ALIAS, ProxySettings
 from .util import SandboxError, eprint, exclusive_lock, require_phrase, runtime_dir, state_dir
 
 SPEC_VERSION = 2
@@ -99,6 +99,16 @@ class Context:
             if words not in candidates:
                 candidates.append(words)
         return candidates
+
+    @property
+    def proxy_settings(self) -> ProxySettings:
+        return ProxySettings(
+            connect_ports=self.config.proxy_connect_ports,
+            passthrough=tuple(
+                dict.fromkeys([*self.config.tls_passthrough, *self.user.tls_passthrough])
+            ),
+            trusted_cas=trust.read_ca_files(self.user.tls_ca_files),
+        )
 
     @property
     def proxy_base_image(self) -> str:
@@ -170,6 +180,7 @@ def make_plan(ctx: Context, home: str | None = None) -> Plan:
         path = workspace_path(root, rel)
         mounts.append(BindMount(str(path), str(path), readonly=True))
     mounts += [BindMount(str(d), str(d), readonly=readonly) for d in layout.external_dirs]
+    mounts.append(BindMount(str(trust.host_dir(project)), trust.CONTAINER_DIR, readonly=True))
     mounts += validate_extra_mounts(
         ctx.config.mounts,
         Path.home(),
@@ -525,10 +536,12 @@ def ensure_proxy_container(ctx: Context, proxy_image: str) -> bool:
         engine.run("rm", "-f", project.proxy_container)
     # A VOLUME of the base image (the official mitmproxy image has one) would get an anonymous
     # volume on the host, outliving the stateless proxy: cover each with a tmpfs instead.
+    # /tmp holds the CA key, which must not outlive a run either.
     image = engine.inspect("image", proxy_image) or {}
+    volumes = image.get("Config", {}).get("Volumes", [])
     tmpfs = [
         arg
-        for path in image.get("Config", {}).get("Volumes", [])
+        for path in dict.fromkeys([CONTAINER_TMP, *volumes])
         for arg in ("--tmpfs", f"{path}:rw,nosuid,nodev,mode=1777")
     ]
     engine.run(
@@ -544,20 +557,21 @@ def ensure_proxy_container(ctx: Context, proxy_image: str) -> bool:
     return True
 
 
-def start_proxy(ctx: Context) -> None:
-    """Make the proxy run with up-to-date tier configuration."""
+def start_proxy(ctx: Context, settings: ProxySettings) -> bool:
+    """Make the proxy run with up-to-date tier configuration; returns whether it was started
+    (and so has a new CA)."""
     project, engine = ctx.project, ctx.engine
     subnet = engine.network_subnet(project.network)
     running = engine.container_status(project.proxy_container) == "running"
     if not running:
         proxyctl.clear_deadline(engine, project)  # a (re)started proxy begins on the base tier
-    proxyctl.write_base_tier(engine, project, ctx.config, subnet)
+    proxyctl.write_base_tier(engine, project, settings, subnet)
     if running:
         if not proxyctl.request_reload(engine, project):
             raise SandboxError("The proxy did not pick up its new configuration.")
-        return
-    engine.run("start", project.proxy_container)
-    proxyctl.wait_until_serving(engine, project)
+        return False
+    proxyctl.start_and_wait(engine, project)
+    return True
 
 
 def create_sandbox(ctx: Context, *, unsafe_sockets: bool = False) -> None:
@@ -570,6 +584,7 @@ def create_sandbox(ctx: Context, *, unsafe_sockets: bool = False) -> None:
         for message in devcontainer.not_applied(metadata):
             eprint(f"warning: {message}")
     proxy_image = ensure_proxy_image(engine, ctx.proxy_base_image)
+    settings = ctx.proxy_settings
     plan = make_plan(ctx, image.home)
     check_container_paths(ctx, plan)  # again: `~` in mount targets is the image's home now
     check_sockets(ctx, plan, unsafe=unsafe_sockets)
@@ -610,7 +625,8 @@ def create_sandbox(ctx: Context, *, unsafe_sockets: bool = False) -> None:
 
         if ensure_proxy_container(ctx, proxy_image):
             created.append(("container", project.proxy_container))
-        start_proxy(ctx)
+        start_proxy(ctx, settings)
+        trust.prepare(project)
 
         spec = compute_spec(ctx, plan, image.base_id)
         labels = {
@@ -640,6 +656,7 @@ def create_sandbox(ctx: Context, *, unsafe_sockets: bool = False) -> None:
         args += [image.ref, "infinity"]
         engine.run(*args)
         created.append(("container", project.workspace_container))
+        trust.update(engine, project, settings.trusted_cas, refetch=True)
         harnesses.add_helper(engine, project.workspace_container)
         engine.run("start", project.workspace_container)
         fix_state_ownership(ctx, image.home)
@@ -824,8 +841,11 @@ def ensure_ready(ctx: Context, *, unsafe_sockets: bool = False) -> None:
             check_mounts(ctx, plan, labels.get(LABEL_HOME, f"/home/{ctx.username}"))
         else:
             eprint("Starting the sandbox ...")
+        settings = ctx.proxy_settings
         ensure_proxy_container(ctx, ensure_proxy_image(engine, ctx.proxy_base_image))
-        start_proxy(ctx)
+        started = start_proxy(ctx, settings)
+        # Before the workspace starts: its bundle must trust this run of the proxy.
+        trust.update(engine, project, settings.trusted_cas, refetch=started)
         if state != "running":
             # Again on every start: a container created before it existed gets it, and an
             # older version is replaced.
@@ -918,6 +938,7 @@ def exec_env(
         "GIT_CONFIG_VALUE_0": "*",
         "GIT_OPTIONAL_LOCKS": "0",
         "AGENT_SANDBOX": "1",
+        **dict.fromkeys(trust.BUNDLE_ENV, trust.BUNDLE),
     }
     configured = set(ctx.config.env_set) | {n for n in ctx.config.env_pass if n in os.environ}
     if path is not None and "PATH" not in configured:
@@ -1142,6 +1163,7 @@ def remove_by_id(engine: Engine, sandbox_id: str, *, state: bool) -> list[str]:
             engine.run("volume", "rm", name)
             removed.append(f"volume {name}")
     shutil.rmtree(runtime_dir() / sandbox_id, ignore_errors=True)
+    trust.forget(sandbox_id)
     if state:
         setup_record_path(sandbox_id).unlink(missing_ok=True)
         secretfiles.forget_rotated(sandbox_id)

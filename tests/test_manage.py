@@ -14,6 +14,8 @@ from agent_sandbox.util import SandboxError
 
 from .conftest import make_repo
 from .fakes import FakeEngine
+from .test_sandbox import make_ctx
+from .test_trust import PROXY_1, PROXY_2, SYSTEM
 
 
 def test_init_project(repo: Path) -> None:
@@ -334,3 +336,19 @@ def test_root_file_findings_note_an_incomplete_scan(
     monkeypatch.setattr(manage, "scan_for_root_files", lambda tree, skip: scan)
     findings = manage.root_file_findings(ctx)
     assert findings[0] == ("note", f"the scan of {repo} stopped after 50000 entries")
+
+
+def test_proxy_ca_trusted(repo: Path) -> None:
+    engine = FakeEngine()
+    ctx = make_ctx(repo, engine)
+    p = ctx.project
+    engine.on(("exec", p.workspace_container, "cat"), lambda args: SYSTEM + PROXY_1)
+    engine.on(("exec", p.proxy_container, "cat"), lambda args: PROXY_1)
+    ok, text = manage.proxy_ca_trusted(ctx)
+    assert ok and "trusts the proxy's current CA" in text
+    engine.on(("exec", p.proxy_container, "cat"), lambda args: PROXY_2)
+    ok, text = manage.proxy_ca_trusted(ctx)
+    assert not ok and "restart the sandbox" in text
+    engine.on(("exec", p.proxy_container, "cat"), lambda args: subprocess.CompletedProcess(args, 1))
+    ok, text = manage.proxy_ca_trusted(ctx)
+    assert not ok and "cannot be read" in text

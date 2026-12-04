@@ -199,13 +199,22 @@ def read_proxy_env(environ: Mapping[str, str]) -> ProxyEnv:
 # --- tier policies ----------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class ProxySettings:
+    """What every tier takes from the configuration, besides the allowlists."""
+
+    connect_ports: tuple[int, ...] = DEFAULT_CONNECT_PORTS
+    passthrough: tuple[str, ...] = ()
+    trusted_cas: str = ""  # PEM certificates of [tls] ca_files
+
+
 def tier_policy(
     env: ProxyEnv,
     *,
     entries: Sequence[str],
     allow_all: bool,
     denylist: Sequence[str],
-    connect_ports: Sequence[int] = DEFAULT_CONNECT_PORTS,
+    settings: ProxySettings = ProxySettings(),
     subnet: str | None = None,
 ) -> Policy:
     """A tier's policy. The host proxy itself is never allowlisted: it is not a request
@@ -216,8 +225,10 @@ def tier_policy(
         denylist=tuple(denylist),
         no_proxy=env.no_proxy,
         upstream=None if env.direct_all else env.upstream,
-        connect_ports=tuple(connect_ports),
+        connect_ports=settings.connect_ports,
         clients=subnet,
+        passthrough=settings.passthrough,
+        trusted_cas=settings.trusted_cas,
     )
 
 

@@ -16,9 +16,10 @@ from .policy import (
     overlaps,
     parse_event,
 )
-from .tiers import PROXY_DIR, PROXY_PORT, PROXY_UID
+from .tiers import CA_FILE, PROXY_DIR, PROXY_PORT, PROXY_UID
 
 __all__ = [
+    "CA_FILE",
     "PROXY_DIR",
     "PROXY_PORT",
     "PROXY_UID",

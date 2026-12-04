@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from .config import UserConfig
 from .util import SandboxError
 
 ENGINE_ENV_ROOTFUL = "AGENT_SANDBOX_ALLOW_ROOTFUL"
+MAX_SYMLINKS = 8
 
 
 class EngineError(SandboxError):
@@ -228,6 +230,27 @@ class Engine:
         if result.returncode != 0:
             detail = result.stderr.decode("utf-8", "replace").strip()
             raise EngineError(f"Copying into {container} failed: {detail}")
+
+    def read_file(self, container: str, path: str) -> bytes | None:
+        """A regular file of a (possibly stopped) container, following symlinks; None if
+        there is none."""
+        for _ in range(MAX_SYMLINKS):
+            cmd = [*self.base_cmd(), "cp", f"{container}:{path}", "-"]
+            result = subprocess.run(cmd, capture_output=True, check=False)
+            if result.returncode != 0:
+                return None
+            try:
+                with tarfile.open(fileobj=io.BytesIO(result.stdout)) as tar:
+                    member = tar.next()
+                    if member is not None and member.issym():
+                        target = posixpath.join(posixpath.dirname(path), member.linkname)
+                        path = posixpath.normpath(target)
+                        continue
+                    data = tar.extractfile(member) if member and member.isfile() else None
+                    return data.read() if data else None
+            except tarfile.TarError:
+                return None
+        return None
 
     def exec_replace(self, args: list[str]) -> None:
         """Replace this process with the engine, so the terminal and exit code pass through."""

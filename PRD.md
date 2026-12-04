@@ -43,7 +43,8 @@ Key properties:
   manipulated agent can reach: the allowlisted model APIs normally, more only for a limited time
   the user opened.
 - The container sits on an **internal network** (no route out). Its only way out is a proxy
-  container (mitmproxy) with an allowlist. Blocking the internal network (10.0.0.0/8) by default is
+  container (mitmproxy) with an allowlist; it decrypts HTTPS, so the sandbox trusts its CA, a
+  new one for every start of the proxy. Blocking the internal network (10.0.0.0/8) by default is
   required by security policy.
 - Rootless engines are preferred; rootful is supported with an explicit opt-in, since its
   isolation is weaker: root in the sandbox is root on the host (a root shell can, for one, leave
@@ -202,7 +203,9 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
   `[[mounts]]` (`source`, `target` defaulting to `source`, always read-only), `[state] paths`
   (default `.claude`, `.copilot`, `.local/share/opencode`, `.config/opencode`,
   `.cache/pre-commit`), `[proxy] base_image` and `connect_ports` (ports CONNECT tunnels may go to,
-  default `[443]`), `[setup] create`/`start`. Unknown keys are errors.
+  default `[443]`), `[tls] passthrough` (hosts whose HTTPS the proxy does not decrypt, allowlist
+  syntax; see §5), `[setup] create`/`start`. Unknown keys are errors; `[tls] ca_files` is refused
+  with a hint that it belongs in the user config (it names host files).
 - Workspace paths (`protected`, `isolated`) are relative to the workspace root and normalised
   (`./x/` -> `x`); absolute paths, `..`, `.`, anything under `.git` or `.agent-sandbox` (already
   read-only) and a path that is protected and isolated at once (equal or nested) are errors.
@@ -228,7 +231,9 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
 `engine`, `docker_context`, `allow_rootful`, `git` (`ro`/`rw`), `state_volume`
 (`per-workspace` or a shared name), `harness` (tried before the project's list),
 `[workspaces."/abs/path"]` overrides (`git`, `state_volume`, `harness`), `[proxy] base_image`,
-`devcontainer_cli` (command list, default `["devcontainer"]`).
+`[tls] ca_files` (absolute or `~` paths of PEM files with CA certificates, e.g. a company's
+internal CA) and `[tls] passthrough` (added to the project's list), `devcontainer_cli` (command
+list, default `["devcontainer"]`).
 Shared state volumes belong to no single workspace: `rm --state` and `prune` keep them (with a note)
 and `ls` does not list them.
 Env overrides: `AGENT_SANDBOX_CONFIG_DIR`, `_STATE_DIR`, `_RUNTIME_DIR`, `AGENT_SANDBOX_ALLOW_ROOTFUL`.
@@ -277,8 +282,33 @@ running are not interrupted and keep the access until the user restarts.
   - **net**: base + `allow.extra` + `--allow` hosts (or allow-all), active only while a deadline file
     in the future exists.
 - The proxy is mitmproxy (replacing tinyproxy in 0.4.0, which could not grow into credential
-  injection or path rules). It decrypts nothing yet: every CONNECT tunnel is passed through, and
-  decisions are made per CONNECT (host and port) and per plain HTTP request (host).
+  injection or path rules). Decisions are made per CONNECT (host and port) and per plain HTTP
+  request (host); requests inside a tunnel go to the host the CONNECT named.
+- HTTPS is decrypted: the gate terminates every tunnel's TLS with a certificate from its own CA
+  and opens its own TLS connection to the server (HTTP/2 on both sides when the client offers
+  it). Request and response bodies are passed on chunk by chunk as they arrive, never buffered
+  (by both mitmproxy processes): mitmproxy would otherwise hold a body until it is complete,
+  stalling server-sent events of model APIs; decisions only need the request line and headers.
+  The CA is created at every start of the
+  proxy, in `/tmp`, a tmpfs, so its key never leaves the container's memory; its certificate is
+  published as `/var/lib/asb/ca.pem` before the proxy reports its state. The gate verifies
+  servers (and an `https://` host proxy) with the public roots of its image (certifi) plus the
+  certificates of `[tls] ca_files`, which travel in the policy, so changing them needs no
+  restart. Hosts of `[tls] passthrough` (project and user lists) keep their TLS end to end: the
+  escape hatch for clients that cannot trust the proxy's CA (certificate pinning, client
+  certificates, a trust store of their own); allow and deny decisions still apply to them.
+- The workspace trusts the proxy through one bundle: the image's own roots (the first of the
+  usual distribution paths, `/etc/ssl/certs/ca-certificates.crt` and others, read with `cp`;
+  needed for pass-through hosts), the `[tls] ca_files` certificates and the proxy's CA. It is
+  kept in `$XDG_STATE_HOME/agent-sandbox/trust/<id>/etc/ca-bundle.pem`, a directory mounted
+  read-only at `/etc/agent-sandbox`, and replaced atomically (never rewritten in place) whenever
+  a part changes, in particular after every start of the proxy and before the workspace starts.
+  The image's system bundle is left alone; execs get `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+  `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `PIP_CERT`, `DENO_CERT`,
+  `CARGO_HTTP_CAINFO` and `AWS_CA_BUNDLE` pointing at it. Clients that ignore all of these (Java's
+  keystore, roots compiled into a binary) fail the handshake: the proxy logs an `untrusted`
+  event, which `net` shows with a hint to `[tls] passthrough`. `doctor` checks that the bundle
+  holds the running proxy's CA.
 - The proxy has no host mount. The CLI pushes one policy per tier (`base.json`, `net.json`: the
   allowlist, allow-all, the denylist, `NO_PROXY`, the upstream with its credentials, the CONNECT
   ports and the client network), `deadline` (epoch seconds) and `reload` (a nonce) into
@@ -291,7 +321,9 @@ running are not interrupted and keep the access until the user restarts.
 - `cp` writes files in place, so a policy is only used once it parses as complete JSON (a cut file
   never does); until then the previous one stays active. Pushes are ordered (policies before
   `deadline`/`reload`). A (re)started proxy deletes `deadline` and `state` and refuses everything
-  until it has loaded the base tier.
+  until it has loaded the base tier. Before starting the proxy the CLI pushes a fresh `reload`
+  nonce and waits for a `state` naming it, so what an earlier run left is never mistaken for
+  readiness (nor its `ca.pem` for the current CA).
 - Decisions, in this order: a CONNECT to a port outside `[proxy] connect_ports` (default 443) is
   refused; a denylisted host is refused in every tier and mode; without allow-all, a host no
   allowlist entry covers is refused. Refusals are `403` responses that name the reason. Hosts are
@@ -309,10 +341,12 @@ running are not interrupted and keep the access until the user restarts.
   through the helper. Only clients on the sandbox network may use the gate.
 - The proxy reports every decision as an `agent-sandbox-event {"host", "port", "outcome"}` line on
   stdout, i.e. the container log; outcomes are `allowed`, `refused` (not allowlisted), `denied`
-  (denylist), `internal` (allow-all) and `port`. mitmproxy's own output is limited to warnings.
+  (denylist), `internal` (allow-all), `port` and `untrusted` (after `allowed`: the client refused
+  the proxy's certificate). mitmproxy's own output is limited to warnings.
 - The proxy container runs as `nobody` (65534) with all capabilities dropped and `no-new-privileges`;
   on rootless engines that is a sub-uid owning nothing on the host. Its root filesystem stays
-  writable because `cp` refuses read-only ones and does not reach a tmpfs. Upstream proxy
+  writable because `cp` refuses read-only ones and does not reach a tmpfs; `/tmp` (the CA key)
+  and every `VOLUME` of the base image are tmpfs mounts. Upstream proxy
   credentials only exist in the CLI's memory and inside the proxy container. The image's
   `--prepare` step checks the mitmproxy major version and creates `/var/lib/asb`; every
   instruction uses the exec form, so the base image needs no shell (`doctor` runs `python3`).
@@ -650,8 +684,9 @@ secrets already committed, unless the history check finds them: the agent can re
 
 - Unit tests (pytest, no engine): config parsing/validation, durations, allowlist and NO_PROXY parsing,
   tier policies and the proxy's decisions (routes, allow-all, the denylist), the policy files and
-  tier switching, the mitmproxy addons (with mitmproxy's test helpers), proxy event parsing, derived
-  tag naming, spec hashing,
+  tier switching, the mitmproxy addons (with mitmproxy's test helpers: pass-through, untrusted
+  clients, trusted CAs), proxy event parsing, the workspace's CA bundle (parts, caching, symlinked
+  system bundles), derived tag naming, spec hashing,
   uid-map arithmetic, symmetric ACLs, the reclaim walk, the reclaim `chown` ids and its no-op when
   the sandbox user is the host user, mount validation, socket scan, approval (trees, binary files,
   old snapshots), argument parsing, probe parsing, devcontainer metadata (remote user, not-applied
@@ -665,8 +700,9 @@ secrets already committed, unless the history check finds them: the agent can re
   (default `/var/tmp`) and isolated `AGENT_SANDBOX_*_DIR`; no image pulls, so the base image
   must be local): create and exec, ownership/ACL, a file replaced by `sed -i` in the
   sandbox stays writable on the host, `repair` reclaims a sub-uid-owned file the host cannot write,
-  read-only `.git`, tiers via
-  `CONNECT`/`GET` through `/dev/tcp/proxy/8888`, `net` expiry/extend/stop/SIGKILL, allow-all, promotion,
+  read-only `.git`, tiers via `CONNECT`/`GET` through `/dev/tcp/proxy/8888`, HTTPS decrypted with
+  the proxy's CA (curl and Python trust it, a pass-through host keeps its own certificate, a
+  restarted proxy's new CA reaches the bundle), `net` expiry/extend/stop/SIGKILL, allow-all, promotion,
   approval, drift/recreate, sockets, rm/ls/prune, clone, linked worktree, shared state volume, derived
   image on Alpine, host-path working directory, protected paths read-only and created empty on the
   host, isolated volumes hiding the host copy, owned by the user and surviving `recreate`, `/tmp`
@@ -718,6 +754,16 @@ secrets already committed, unless the history check finds them: the agent can re
   deleted. Such workspaces are refused at creation instead (keeping the host path inside means
   their parents would be root-owned directories in the tmpfs; Claude Code, for one, refuses a
   root-owned `/tmp/claude-<uid>`).
+- **Decrypting only selected hosts** (bump just the hosts credentials or path rules need, which
+  would allow a CA with name constraints): rejected. Decrypting everything gives every host the
+  same view (path rules, credential placeholders sent to the wrong host) and HTTP/2 on both
+  sides; `[tls] passthrough` covers clients that cannot cope. The CA is new at every proxy start
+  and its key stays in memory, so a key leaked from one run is worthless after the next start.
+- **Workspace trust by overwriting the image's system bundle** (bind-mounting over
+  `/etc/ssl/certs/ca-certificates.crt`, or running `update-ca-certificates` as root): rejected.
+  The paths differ between distributions, a bind-mounted file cannot be replaced atomically, and
+  root execs would depend on tools the image may lack. A separate bundle plus the variables the
+  common clients read leaves the image untouched; clients that read none of them are the price.
 - **File-system watcher fixing ownership/ACLs as they drift**: rejected. Symmetric ACLs remove
   the common cause (replaced files carrying a copied ACL). A watcher would be a host daemon that
   has to run whenever the sandbox runs, needs inotify watches for the whole tree, races the agent's

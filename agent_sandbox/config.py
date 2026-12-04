@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, TypeGuard
 
+from .proxy import parse_allow_entry
 from .util import SandboxError, config_dir
 
 PROJECT_DIR = ".agent-sandbox"
@@ -80,6 +81,8 @@ class ProjectConfig:
     proxy_base_image: str | None = None
     # Ports the proxy opens CONNECT tunnels to (plain HTTP may use any port).
     proxy_connect_ports: tuple[int, ...] = (443,)
+    # Hosts whose HTTPS the proxy does not decrypt (allowlist syntax).
+    tls_passthrough: list[str] = field(default_factory=list)
     setup_create: list[str] = field(default_factory=list)
     setup_start: list[str] = field(default_factory=list)
 
@@ -112,6 +115,9 @@ class UserConfig:
     harness: list[list[str]] = field(default_factory=list)
     workspaces: dict[str, WorkspaceOverride] = field(default_factory=dict)
     proxy_base_image: str | None = None
+    tls_passthrough: list[str] = field(default_factory=list)
+    # Absolute paths of PEM files with CA certificates the proxy trusts for servers.
+    tls_ca_files: list[str] = field(default_factory=list)
     devcontainer_cli: list[str] = field(default_factory=lambda: list(DEFAULT_DEVCONTAINER_CLI))
     # None: no limits (the default); a table, even an empty one, opts in.
     resources: ResourceLimits | None = None
@@ -289,6 +295,7 @@ def parse_project_config(data: TomlTable, where: str = CONFIG_FILE) -> ProjectCo
             "mounts",
             "state",
             "proxy",
+            "tls",
             "setup",
         },
         where,
@@ -422,6 +429,13 @@ def parse_project_config(data: TomlTable, where: str = CONFIG_FILE) -> ProjectCo
             f"{where}: [proxy] connect_ports must be a non-empty list of port numbers."
         )
 
+    tls = _table(data, "tls", where)
+    if "ca_files" in tls:
+        raise SandboxError(
+            f"{where}: [tls] ca_files belongs in the user config (it names files on the host)."
+        )
+    _only(tls, {"passthrough"}, f"{where} [tls]")
+
     setup = _table(data, "setup", where)
     _only(setup, {"create", "start"}, f"{where} [setup]")
     setup_create = _string_list(setup.get("create", []), f"{where} [setup] create")
@@ -445,6 +459,7 @@ def parse_project_config(data: TomlTable, where: str = CONFIG_FILE) -> ProjectCo
         secrets_history_depth=secrets_history_depth,
         proxy_base_image=base,
         proxy_connect_ports=tuple(dict.fromkeys(connect_ports)),
+        tls_passthrough=_passthrough(tls, where),
         setup_create=setup_create,
         setup_start=setup_start,
     )
@@ -473,6 +488,7 @@ def parse_user_config(data: TomlTable, where: str = "user config") -> UserConfig
             "state_volume",
             "workspaces",
             "proxy",
+            "tls",
             "devcontainer_cli",
             "harness",
             "resources",
@@ -531,7 +547,20 @@ def parse_user_config(data: TomlTable, where: str = "user config") -> UserConfig
     _only(proxy, {"base_image"}, f"{where} [proxy]")
     if isinstance(base_image := proxy.get("base_image"), str):
         config.proxy_base_image = base_image
+    tls = _table(data, "tls", where)
+    _only(tls, {"passthrough", "ca_files"}, f"{where} [tls]")
+    config.tls_passthrough = _passthrough(tls, where)
+    for raw in _string_list(tls.get("ca_files", []), f"{where} [tls] ca_files"):
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise SandboxError(f"{where}: [tls] ca_files: {raw!r} must be an absolute path.")
+        config.tls_ca_files.append(str(path))
     return config
+
+
+def _passthrough(tls: TomlTable, where: str) -> list[str]:
+    entries = _string_list(tls.get("passthrough", []), f"{where} [tls] passthrough")
+    return list(dict.fromkeys(parse_allow_entry(e, f"{where} [tls] passthrough") for e in entries))
 
 
 def _resources(value: object, where: str) -> ResourceLimits:
