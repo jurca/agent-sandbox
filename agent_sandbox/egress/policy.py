@@ -28,8 +28,18 @@ PRIVATE_CIDRS = (
 )
 
 # "untrusted": a client refused the proxy's certificate (reported after "allowed").
-Outcome = Literal["allowed", "refused", "denied", "internal", "port", "untrusted"]
-OUTCOMES: tuple[Outcome, ...] = ("allowed", "refused", "denied", "internal", "port", "untrusted")
+# "misdirected": a request carried a credential's placeholder to a host the credential is not
+# bound to, or over plain HTTP; it was refused (the event's detail names the credential).
+Outcome = Literal["allowed", "refused", "denied", "internal", "port", "untrusted", "misdirected"]
+OUTCOMES: tuple[Outcome, ...] = (
+    "allowed",
+    "refused",
+    "denied",
+    "internal",
+    "port",
+    "untrusted",
+    "misdirected",
+)
 EVENT_PREFIX = "agent-sandbox-event "
 
 
@@ -132,6 +142,28 @@ class Upstream:
 
 
 @dataclass(frozen=True)
+class Credential:
+    """A real value the gate puts in place of its placeholder, in `headers` of HTTPS requests
+    to `hosts` (allowlist syntax) only."""
+
+    name: str
+    hosts: tuple[str, ...]
+    headers: tuple[str, ...]
+    placeholder: str
+    value: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> Credential:
+        return cls(
+            name=_string(data["name"]),
+            hosts=tuple(_strings(data["hosts"])),
+            headers=tuple(_strings(data["headers"])),
+            placeholder=_string(data["placeholder"]),
+            value=_string(data["value"]),
+        )
+
+
+@dataclass(frozen=True)
 class Policy:
     """One tier. Without `allow_all`, only hosts in `allowlist` are let through."""
 
@@ -144,6 +176,7 @@ class Policy:
     clients: str | None = None  # the network allowed to use the proxy (None: any)
     passthrough: tuple[str, ...] = ()  # hosts whose TLS is tunnelled as it is, not decrypted
     trusted_cas: str = ""  # PEM certificates trusted for servers, besides the public roots
+    credentials: tuple[Credential, ...] = ()
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1) + "\n"
@@ -164,6 +197,7 @@ class Policy:
                 clients=None if data["clients"] is None else str(data["clients"]),
                 passthrough=tuple(_strings(data["passthrough"])),
                 trusted_cas=_string(data["trusted_cas"]),
+                credentials=tuple(Credential.from_dict(c) for c in data["credentials"]),
             )
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"not a complete policy: {exc}") from exc
@@ -238,6 +272,7 @@ class Event:
     host: str
     port: int
     outcome: Outcome
+    detail: str = ""  # for "misdirected": the credential
 
     def line(self) -> str:
         return EVENT_PREFIX + json.dumps(asdict(self))
@@ -250,7 +285,9 @@ def parse_event(line: str) -> Event | None:
         return None
     try:
         data = json.loads(payload)
-        event = Event(str(data["host"]), int(data["port"]), data["outcome"])
+        event = Event(
+            str(data["host"]), int(data["port"]), data["outcome"], str(data.get("detail", ""))
+        )
     except (ValueError, KeyError, TypeError):
         return None
     return event if event.outcome in OUTCOMES and event.host else None

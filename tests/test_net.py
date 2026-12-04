@@ -83,6 +83,8 @@ def test_observed_filtered_mode() -> None:
     assert seen.add(Event("pypi.org", 443, "refused")) is None
     seen.add(Event("a.org", 443, "refused"))
     assert seen.add(Event("example.com", 22, "port")) == "blocked (port 22): example.com"
+    misdirected = seen.add(Event("evil.com", 443, "misdirected", "github"))
+    assert misdirected is not None and "credential 'github' was sent to evil.com" in misdirected
     untrusted = seen.add(Event("jdk.example", 443, "untrusted"))
     assert untrusted is not None and untrusted.startswith("TLS refused by the client: jdk.example")
     assert seen.candidates() == [("pypi.org", 2), ("a.org", 1)]

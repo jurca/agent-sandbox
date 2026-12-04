@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -11,8 +12,9 @@ from mitmproxy.proxy.context import Context
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 from mitmproxy.test import taddons, tflow, tutils
 
-from agent_sandbox.egress import Event, Policy, Upstream
-from agent_sandbox.egress.addon import DIRECT, Direct, Gate
+from agent_sandbox.egress import Credential, Event, Policy, Upstream
+from agent_sandbox.egress.addon import DIRECT, INJECTED, Direct, Gate
+from agent_sandbox.egress.inject import Scrubber
 
 CORP = Upstream("http", "corp", 3128, "u", "p w")
 AUTH = "Basic dTpwIHc="
@@ -242,3 +244,72 @@ def test_bodies_are_streamed_not_buffered(tmp_path: Path) -> None:
             addon.requestheaders(flow)
             addon.responseheaders(flow)
             assert flow.request.stream is True and flow.response.stream is True
+
+
+# --- credentials ------------------------------------------------------------------------
+
+PH, REAL = "ghp_PLACEHOLDERplaceholder0", "ghp_realTOKENrealtoken12345"
+GITHUB = Credential("github", ("api.github.com", ".githubusercontent.com"), ("Authorization",),
+                    PH, REAL)  # fmt: skip
+CRED_POLICY = Policy(allowlist=(".github.com", "evil.com"), credentials=(GITHUB,))
+
+
+def https_flow(host: str, **headers: str) -> http.HTTPFlow:
+    flow = tflow.tflow(req=tutils.treq(host=host, port=443, scheme=b"https", path=b"/user"))
+    flow.request.headers.clear()
+    flow.request.headers.update(headers)
+    return flow
+
+
+def test_placeholders_become_real_values_for_their_hosts(tmp_path: Path) -> None:
+    gate = make_gate(tmp_path, CRED_POLICY)
+    flow = https_flow("api.github.com", Authorization=f"Bearer {PH}", Accept="*/*")
+    gate.requestheaders(flow)
+    assert flow.response is None
+    assert flow.request.headers["Authorization"] == f"Bearer {REAL}"
+    assert flow.request.headers["Accept-Encoding"] == "identity"
+    assert flow.metadata[INJECTED] == ((REAL, PH),)
+    # In another header the placeholder stays what it is (and does no harm).
+    flow = https_flow("raw.githubusercontent.com", **{"X-Token": PH})
+    gate.requestheaders(flow)
+    assert flow.response is None and flow.request.headers["X-Token"] == PH
+    assert INJECTED not in flow.metadata
+
+
+@pytest.mark.parametrize(
+    ("flow", "where"),
+    [(lambda: https_flow("evil.com", Authorization=f"Bearer {PH}"), "evil.com"),
+     (lambda: https_flow("evil.com", Cookie=f"t={PH}"), "evil.com"),
+     (lambda: tflow.tflow(req=tutils.treq(host="evil.com", port=443, scheme=b"https",
+                                          path=f"/?q={PH}".encode())), "evil.com"),
+     (lambda: plain_flow("api.github.com", Authorization=f"Bearer {PH}"), "api.github.com")],
+)  # fmt: skip
+def test_placeholders_elsewhere_are_refused(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    flow: Callable[[], http.HTTPFlow],
+    where: str,
+) -> None:
+    gate = make_gate(tmp_path, Policy(allowlist=("api.github.com", "evil.com"),
+                                      credentials=(GITHUB,)))  # fmt: skip
+    refused = flow()
+    gate.requestheaders(refused)
+    assert refused.response is not None and refused.response.status_code == 403
+    assert "'github'" in (refused.response.text or "")
+    assert REAL not in str(refused.request.headers) and REAL not in refused.request.url
+    port = refused.request.port
+    assert Event(where, port, "misdirected", "github").line() in events(capsys)
+
+
+def test_echoed_real_values_are_scrubbed(tmp_path: Path) -> None:
+    gate = make_gate(tmp_path, CRED_POLICY)
+    flow = https_flow("api.github.com", Authorization=f"Bearer {PH}")
+    gate.requestheaders(flow)
+    flow.response = tutils.tresp(headers=http.Headers(**{"X-Echo": f"Bearer {REAL}"}))
+    gate.responseheaders(flow)
+    assert flow.response.headers["X-Echo"] == f"Bearer {PH}"
+    assert isinstance(flow.response.stream, Scrubber)
+    other = https_flow("api.github.com")
+    other.response = tutils.tresp()
+    gate.responseheaders(other)
+    assert other.response is not None and other.response.stream is True

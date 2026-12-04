@@ -352,3 +352,11 @@ def test_proxy_ca_trusted(repo: Path) -> None:
     engine.on(("exec", p.proxy_container, "cat"), lambda args: subprocess.CompletedProcess(args, 1))
     ok, text = manage.proxy_ca_trusted(ctx)
     assert not ok and "cannot be read" in text
+
+
+def test_unlisted_credential_hosts(repo: Path) -> None:
+    manage.init_project(project_for(repo), "img")
+    (repo / ".agent-sandbox" / "allow.extra").write_text(".github.com\n")
+    ctx = make_ctx(repo)
+    hosts = ("api.github.com", "github.com", "uploads.example.com", ".anthropic.com")
+    assert manage.unlisted_hosts(ctx, hosts) == ["uploads.example.com", ".anthropic.com"]

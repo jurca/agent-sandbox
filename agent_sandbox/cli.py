@@ -69,14 +69,15 @@ COMMANDS
   secrets check                     Run the secret file checks (see `help security`).
   secrets adopt [--dry-run]         Move real secret files out of the workspace, leave symlinks.
   secrets rotated PATH...           Record that a secret once committed at PATH was rotated.
-  help [config|setup|network|security|COMMAND]
+  help [config|setup|network|credentials|security|COMMAND]
 
 OPTIONS
   {UNSAFE_FLAG}
                                     Allow mounting directories that contain unix sockets
                                     (asks you to type a confirmation phrase).
 
-More: `agent-sandbox help config`, `help setup`, `help network`, `help security`.
+More: `agent-sandbox help config`, `help setup`, `help network`, `help credentials`,
+`help security`.
 """
 
 HELP_CONFIG = f"""\
@@ -166,6 +167,8 @@ User-level configuration: ~/.config/agent-sandbox/config.toml (never in the repo
   [tls] ca_files = ["~/corp-root.pem"]       CA certificates the proxy trusts for servers
                                              (and the sandbox, for pass-through hosts)
   [tls] passthrough = ["mtls.example.com"]   added to the project's list
+  [credentials.NAME]                         tokens the agent uses without seeing them; see
+                                             `agent-sandbox help credentials`
   devcontainer_cli = ["devcontainer"]        how to run the devcontainers CLI, for example
                                              ["npx", "@devcontainers/cli"]
 
@@ -257,6 +260,50 @@ Host proxy: if HTTP_PROXY/HTTPS_PROXY/NO_PROXY are set where you run agent-sandb
 forwards through that proxy and sends NO_PROXY hosts directly (lowercase variables win; an
 http:// or https:// proxy URL, not socks; ports and IPv6 in NO_PROXY are ignored with a
 warning).
+"""
+
+HELP_CREDENTIALS = """\
+CREDENTIALS
+
+A credential lets the agent use a token without ever seeing it. The sandbox gets a
+placeholder of the same shape (the token's public prefix such as ghp_ or sk-ant-api03-, then
+random characters of the same kinds, the same length); the proxy puts the real token in its
+place in requests to the credential's hosts. Credentials live only in the user configuration
+(~/.config/agent-sandbox/config.toml), never in a repository:
+
+  [credentials.github]
+  hosts = ["api.github.com", "github.com"]   who may receive it (allowlist syntax)
+  value_cmd = "gh auth token"                or value_env = "VAR" / value_file = "~/path"
+  env = "GH_TOKEN"                           variables that hold the placeholder
+  git = true                                 also answer git's credential requests
+  headers = ["Authorization"]                where it is replaced (the default)
+  workspaces = ["~/work"]                    only for workspaces below these (default: all)
+  prefix = "ghp_"                            the public prefix, if not a known one
+
+  [credentials.anthropic]
+  hosts = ["api.anthropic.com"]
+  headers = ["x-api-key"]
+  value_env = "ANTHROPIC_API_KEY"
+  env = "ANTHROPIC_API_KEY"
+
+THE AGENT CAN DO ANYTHING THE TOKEN ALLOWS on its hosts, including irreversible, destructive
+actions, actions that run up unexpectedly high bills, and actions that can harm you or your
+public image. It only never learns the value, so it cannot take it elsewhere. Give it a token
+scoped to what the agent needs: a fine-grained, short-lived one with the fewest permissions.
+
+- The real value is read at every start (value_cmd runs then) and only exists in this CLI's
+  memory and in the proxy container. Placeholders are made once per workspace and kept, so
+  tokens the agent stored keep working; `rm --state` forgets them.
+- Only HTTPS requests to the hosts get the real value, in the listed headers, as they are
+  (`Bearer <placeholder>`) or inside Basic credentials (git's). The hosts also need to be in
+  an allowlist; they cannot be in [tls] passthrough.
+- A request that carries a placeholder (in any header or the URL) to another host, or over
+  plain HTTP, is refused. That should never happen on its own: something may be following
+  instructions planted in what the agent read (prompt injection). `net` shows it live, and the
+  next start warns about it.
+- Real values the server echoes back are replaced with the placeholder in response headers and
+  bodies (requests with a credential ask for uncompressed responses for that). Request bodies
+  and WebSocket messages are not checked.
 """
 
 HELP_SECURITY = """\
@@ -504,6 +551,7 @@ def _dispatch(argv: list[str]) -> int:
             "setup": HELP_SETUP,
             "network": HELP_NETWORK,
             "security": HELP_SECURITY,
+            "credentials": HELP_CREDENTIALS,
         }
         if topic in texts:
             print(texts[topic])

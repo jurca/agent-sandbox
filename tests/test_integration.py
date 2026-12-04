@@ -629,6 +629,105 @@ def test_https_is_decrypted_with_a_ca_the_sandbox_trusts(env: Env, scratch: Path
     assert bundle() != before
 
 
+ECHO_SERVER = r"""
+import http.server, json, ssl
+class Echo(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        received = self.headers.get("Authorization", "")
+        with open("/srv/received", "a") as log:
+            log.write(received + "\n")
+        body = json.dumps({"authorization": received}).encode()
+        self.send_response(200)
+        self.send_header("X-Echo", received)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = http.server.HTTPServer(("0.0.0.0", 443), Echo)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain("/srv/cert.pem", "/srv/key.pem")
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"""
+ECHO_IMAGE = os.environ.get("ASB_TEST_ECHO_IMAGE", IMAGE)  # needs python3
+REAL_TOKEN = "ghp_" + "Real0Token" * 3 + "123456"
+
+
+@pytest.fixture
+def echo_server(env: Env) -> Iterator[tuple[str, Path]]:
+    """An HTTPS server on the engine's default network that echoes the Authorization it got,
+    with a self-signed certificate (trusted through [tls] ca_files)."""
+    if shutil.which("openssl") is None or not has_image(ECHO_IMAGE):
+        pytest.skip(f"needs openssl and {ECHO_IMAGE}")
+    directory = env.base / "echo"
+    directory.mkdir()
+    (directory / "serve.py").write_text(ECHO_SERVER)
+    name = f"asb-it-echo-{os.getpid()}"
+    engine("run", "-d", "--name", name, "--user", "0", "-v", f"{directory}:/srv",
+           "--entrypoint", "sleep", ECHO_IMAGE, "infinity", check=True)  # fmt: skip
+    try:
+        address = engine(
+            "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            name, check=True,
+        ).stdout.strip()  # fmt: skip
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-keyout", str(directory / "key.pem"), "-out", str(directory / "cert.pem"),
+             "-subj", "/CN=echo", "-addext", f"subjectAltName=IP:{address}"],
+            check=True, capture_output=True,
+        )  # fmt: skip
+        (directory / "key.pem").chmod(0o644)
+        engine("exec", "-d", name, "python3", "/srv/serve.py", check=True)
+        yield address, directory
+    finally:
+        engine("rm", "-f", name)
+
+
+def test_credentials_are_injected_for_their_hosts_only(
+    env: Env, scratch: Path, echo_server: tuple[str, Path]
+) -> None:
+    address, directory = echo_server
+    env.vars["ASB_IT_TOKEN"] = REAL_TOKEN
+    env.user_config.write_text(
+        f'[tls]\nca_files = ["{directory / "cert.pem"}"]\n'
+        f'[credentials.github]\nhosts = ["{address}"]\nvalue_env = "ASB_IT_TOKEN"\n'
+        f'env = "GH_TOKEN"\ngit = true\nworkspaces = ["{scratch}"]\n'
+    )
+    try:
+        with (scratch / ".agent-sandbox" / "allow.base").open("a") as handle:
+            handle.write(f"{address}\nexample.com\n")
+        run = PtyRun(env, scratch, ("exec", "--", "true"), answer((r"Approve this", "y"))).start()
+        assert run.wait().code == 0, run.output
+        assert "can do ANYTHING the token allows" in run.output  # told once, at the first use
+        placeholder = sh(env, scratch, 'printf %s "$GH_TOKEN"')
+        assert placeholder.startswith("ghp_") and len(placeholder) == len(REAL_TOKEN)
+        assert placeholder != REAL_TOKEN
+        # The server gets the real token; what it echoes comes back as the placeholder.
+        echoed = sh(
+            env, scratch, f'curl -sS -D - -H "Authorization: Bearer $GH_TOKEN" https://{address}/'
+        )
+        assert (directory / "received").read_text() == f"Bearer {REAL_TOKEN}\n"
+        assert REAL_TOKEN not in echoed and echoed.count(placeholder) == 2, echoed
+        # git asks the helper, and gets the placeholder.
+        fill = sh(
+            env, scratch, f"printf 'protocol=https\\nhost={address}\\n\\n' | git credential fill"
+        )
+        assert f"username=x-access-token\npassword={placeholder}\n" in fill
+        # Anywhere else, the request is refused, and the next start says so.
+        refused = sh(
+            env,
+            scratch,
+            'curl -sS -w " %{http_code}" -H "Authorization: Bearer $GH_TOKEN" https://example.com/',
+        )
+        assert refused.endswith(" 403") and "'github'" in refused
+        assert "'github' to example.com (1x)" in ok(env, scratch, "exec", "--", "true").err
+        assert (
+            f"credential: github -> {address} (as GH_TOKEN, git)" in ok(env, scratch, "status").out
+        )
+    finally:
+        env.user_config.unlink(missing_ok=True)
+        env.vars.pop("ASB_IT_TOKEN", None)
+
+
 def test_net_session_opens_and_expires(env: Env, workspace: Path) -> None:
     proc = subprocess.Popen(
         [LAUNCHER, "net", "12s", "--allow", "example.com"],

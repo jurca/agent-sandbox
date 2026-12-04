@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import proxy
 from .config import ALLOW_BASE_FILE, ALLOW_EXTRA_FILE, DENY_FILE, PROJECT_DIR
-from .egress import CA_FILE, PROXY_DIR, PROXY_UID
+from .egress import CA_FILE, PROXY_DIR, PROXY_UID, Event, parse_event
 from .engine import Engine
 from .project import Project
 from .util import SandboxError, atomic_write, eprint, runtime_dir
@@ -223,6 +223,13 @@ def read_proxy_ca(engine: Engine, project: Project) -> str:
     if "BEGIN CERTIFICATE" not in result.stdout:
         raise SandboxError("The proxy did not publish its CA certificate.")
     return result.stdout
+
+
+def events_since(engine: Engine, project: Project, since: float) -> list[Event]:
+    """The proxy's decisions logged since `since` (lost when the container was replaced)."""
+    result = engine.run("logs", "--since", f"{since:.3f}", project.proxy_container, check=False)
+    lines = (result.stdout + result.stderr).splitlines() if result.returncode == 0 else []
+    return [event for line in lines if (event := parse_event(line)) is not None]
 
 
 def follow_log(engine: Engine, project: Project, since: float) -> subprocess.Popen[str]:

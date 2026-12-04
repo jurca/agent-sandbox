@@ -12,7 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from urllib.parse import unquote, urlsplit
 
-from .egress import PROXY_UID, Policy, Upstream, narrower, overlaps
+from .egress import PROXY_UID, Credential, Policy, Upstream, narrower, overlaps
 from .util import SandboxError
 
 PROXY_ALIAS = "proxy"
@@ -206,6 +206,7 @@ class ProxySettings:
     connect_ports: tuple[int, ...] = DEFAULT_CONNECT_PORTS
     passthrough: tuple[str, ...] = ()
     trusted_cas: str = ""  # PEM certificates of [tls] ca_files
+    credentials: tuple[Credential, ...] = ()
 
 
 def tier_policy(
@@ -229,6 +230,7 @@ def tier_policy(
         clients=subnet,
         passthrough=settings.passthrough,
         trusted_cas=settings.trusted_cas,
+        credentials=settings.credentials,
     )
 
 

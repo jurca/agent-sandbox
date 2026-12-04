@@ -13,6 +13,7 @@ from agent_sandbox import manage, sandbox, trust, util
 from agent_sandbox.config import (
     DEFAULT_ISOLATED,
     DEFAULT_PROTECTED,
+    CredentialSpec,
     MountSpec,
     ProjectConfig,
     ResourceLimits,
@@ -341,6 +342,25 @@ def test_exec_env(configured: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "TERM" in pairs and "TZ" not in pairs
     assert "CLAUDE_CONFIG_DIR=/home/dev/.claude" in pairs
     assert not any("corp" in p for p in pairs)
+
+
+def test_exec_env_hands_over_placeholders(
+    configured: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REAL_TOKEN", "ghp_" + "x" * 36)
+    github = CredentialSpec(
+        "github", ("github.com",), ("env", "REAL_TOKEN"), env=("GH_TOKEN",), git=True
+    )
+    ctx = make_ctx(configured, user=UserConfig(credentials=[github]))
+    (credential,) = ctx.proxy_settings.credentials
+    args = sandbox.exec_env(ctx, "/home/dev")
+    pairs = dict(a.split("=", 1) for a in args[1::2] if "=" in a)
+    assert pairs["GH_TOKEN"] == credential.placeholder
+    assert "ghp_" + "x" * 36 not in " ".join(args)
+    assert pairs["GIT_CONFIG_COUNT"] == "3"
+    assert pairs["GIT_CONFIG_KEY_0"] == "safe.directory"
+    assert pairs["GIT_CONFIG_KEY_2"] == "credential.https://github.com.helper"
+    assert credential.placeholder in pairs["GIT_CONFIG_VALUE_2"]
 
 
 def test_exec_env_puts_local_bin_on_the_path(configured: Path) -> None:

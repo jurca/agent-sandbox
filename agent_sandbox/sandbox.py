@@ -15,12 +15,13 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from . import approval, devcontainer, harnesses, proxyctl, secretfiles, trust
+from . import approval, credentials, devcontainer, harnesses, proxyctl, secretfiles, trust
 from .config import (
     DEFAULT_PROXY_BASE_IMAGE,
     DOCKERFILE,
     PROJECT_DIR,
     STANDARD_FILES,
+    CredentialSpec,
     ProjectConfig,
     UserConfig,
     load_project_config,
@@ -101,13 +102,22 @@ class Context:
         return candidates
 
     @property
+    def credential_specs(self) -> list[CredentialSpec]:
+        return credentials.applicable(self.user, self.project)
+
+    @property
     def proxy_settings(self) -> ProxySettings:
+        """Reads the CA files and the credentials' real values (runs their commands)."""
+        passthrough = tuple(
+            dict.fromkeys([*self.config.tls_passthrough, *self.user.tls_passthrough])
+        )
+        specs = self.credential_specs
+        credentials.check(specs, self.config, passthrough, reserved=trust.BUNDLE_ENV)
         return ProxySettings(
             connect_ports=self.config.proxy_connect_ports,
-            passthrough=tuple(
-                dict.fromkeys([*self.config.tls_passthrough, *self.user.tls_passthrough])
-            ),
+            passthrough=passthrough,
             trusted_cas=trust.read_ca_files(self.user.tls_ca_files),
+            credentials=credentials.load(self.project, specs),
         )
 
     @property
@@ -842,6 +852,8 @@ def ensure_ready(ctx: Context, *, unsafe_sockets: bool = False) -> None:
         else:
             eprint("Starting the sandbox ...")
         settings = ctx.proxy_settings
+        if settings.credentials:
+            credentials.report_misdirected(engine, project)
         ensure_proxy_container(ctx, ensure_proxy_image(engine, ctx.proxy_base_image))
         started = start_proxy(ctx, settings)
         # Before the workspace starts: its bundle must trust this run of the proxy.
@@ -933,13 +945,19 @@ def exec_env(
         "https_proxy": PROXY_URL,
         "NO_PROXY": "localhost,127.0.0.1,::1",
         "no_proxy": "localhost,127.0.0.1,::1",
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "safe.directory",
-        "GIT_CONFIG_VALUE_0": "*",
         "GIT_OPTIONAL_LOCKS": "0",
         "AGENT_SANDBOX": "1",
         **dict.fromkeys(trust.BUNDLE_ENV, trust.BUNDLE),
+        **credentials.sandbox_env(ctx.project, ctx.credential_specs),
     }
+    git_config = [
+        ("safe.directory", "*"),
+        *credentials.git_config(ctx.project, ctx.credential_specs),
+    ]
+    values["GIT_CONFIG_COUNT"] = str(len(git_config))
+    for index, (key, value) in enumerate(git_config):
+        values[f"GIT_CONFIG_KEY_{index}"] = key
+        values[f"GIT_CONFIG_VALUE_{index}"] = value
     configured = set(ctx.config.env_set) | {n for n in ctx.config.env_pass if n in os.environ}
     if path is not None and "PATH" not in configured:
         values["PATH"] = user_path((extra or {}).get("PATH") or path or DEFAULT_PATH, home)
@@ -1166,5 +1184,6 @@ def remove_by_id(engine: Engine, sandbox_id: str, *, state: bool) -> list[str]:
     trust.forget(sandbox_id)
     if state:
         setup_record_path(sandbox_id).unlink(missing_ok=True)
+        credentials.forget(sandbox_id)
         secretfiles.forget_rotated(sandbox_id)
     return removed

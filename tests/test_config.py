@@ -225,6 +225,69 @@ def test_tls_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         parse_user_config({"tls": {"trust": []}})
 
 
+def test_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", "/home/me")
+    user = parse_user_config(
+        {
+            "credentials": {
+                "github": {
+                    "hosts": ["api.github.com", "GitHub.com"],
+                    "value_cmd": "gh auth token",
+                    "env": "GH_TOKEN",
+                    "git": True,
+                    "workspaces": ["~/work"],
+                },
+                "anthropic": {
+                    "hosts": ["api.anthropic.com"],
+                    "headers": ["x-api-key"],
+                    "value_file": "~/.anthropic-key",
+                    "env": ["ANTHROPIC_API_KEY"],
+                    "prefix": "sk-ant-api03-",
+                },
+            }
+        }
+    )
+    github, anthropic = user.credentials
+    assert github.hosts == ("api.github.com", "github.com")
+    assert github.source == ("cmd", "gh", "auth", "token") and github.headers == ("Authorization",)
+    assert github.env == ("GH_TOKEN",) and github.git and github.workspaces == ("/home/me/work",)
+    assert github.applies_to(Path("/home/me/work/repo")) and github.applies_to(
+        Path("/home/me/work")
+    )
+    assert not github.applies_to(Path("/home/me/workshop"))
+    assert anthropic.source == ("file", "/home/me/.anthropic-key")
+    assert anthropic.headers == ("x-api-key",) and anthropic.prefix == "sk-ant-api03-"
+    assert anthropic.applies_to(Path("/anywhere"))
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [({"value_env": "T"}, "hosts must name"),
+     ({"hosts": ["a.io"]}, "exactly one of"),
+     ({"hosts": ["a.io"], "value_env": "T", "value_file": "/t"}, "exactly one of"),
+     ({"hosts": ["*.a.io"], "value_env": "T"}, "wildcards"),
+     ({"hosts": ["a.io"], "value_env": "T", "headers": ["Host"]}, "cannot carry"),
+     ({"hosts": ["a.io"], "value_env": "T", "headers": ["Proxy-Authorization"]}, "for proxies"),
+     ({"hosts": ["a.io"], "value_env": "T", "env": "HTTPS_PROXY"}, "not a variable"),
+     ({"hosts": ["a.io"], "value_env": "T", "env": "1BAD"}, "not a variable"),
+     ({"hosts": [".a.io"], "value_env": "T", "git": True}, "without a leading dot"),
+     ({"hosts": ["a.io"], "value_env": "T", "workspaces": ["rel"]}, "absolute path"),
+     ({"hosts": ["a.io"], "value_cmd": ""}, "name a command"),
+     ({"hosts": ["a.io"], "value_env": "T", "token": "x"}, "unknown key")],
+)  # fmt: skip
+def test_credential_errors(table: dict[str, object], message: str) -> None:
+    with pytest.raises(SandboxError, match=message):
+        parse_user_config({"credentials": {"c": table}})
+
+
+def test_credentials_cannot_share_variables_or_bad_names() -> None:
+    table = {"hosts": ["a.io"], "value_env": "T", "env": "TOKEN"}
+    with pytest.raises(SandboxError, match="share the variables TOKEN"):
+        parse_user_config({"credentials": {"a": table, "b": table}})
+    with pytest.raises(SandboxError, match="lowercase"):
+        parse_user_config({"credentials": {"GitHub": table}})
+
+
 def test_user_config_defaults() -> None:
     cfg = parse_user_config({})
     assert (cfg.engine, cfg.allow_rootful, cfg.git, cfg.state_volume) == (

@@ -5,6 +5,7 @@ file layout through this facade; `addon` (which needs mitmproxy) only runs in th
 """
 
 from .policy import (
+    Credential,
     Event,
     Policy,
     Upstream,
@@ -23,6 +24,7 @@ __all__ = [
     "PROXY_DIR",
     "PROXY_PORT",
     "PROXY_UID",
+    "Credential",
     "Event",
     "Policy",
     "Upstream",

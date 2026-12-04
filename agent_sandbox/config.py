@@ -36,6 +36,15 @@ DEFAULT_PROTECTED = (".claude", ".agents", ".vscode", ".idea", ".devcontainer")
 DEFAULT_ISOLATED = (".venv", "node_modules")
 DEFAULT_SECRETS = (".env", ".env.*", "*.env")
 DEFAULT_SECRETS_EXCEPT = (".env.example", ".env.sample", ".env.template")
+DEFAULT_CREDENTIAL_HEADERS = ("Authorization",)
+# Variables the toolkit sets itself; a credential cannot take them over.
+RESERVED_ENV = re.compile(
+    r"(HTTPS?_PROXY|NO_PROXY|https?_proxy|no_proxy|PATH|HOME|AGENT_SANDBOX.*|GIT_CONFIG_.*)$"
+)
+_CREDENTIAL_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*$")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+# Headers whose replacement would change where or how a request goes, not who sends it.
+_FORBIDDEN_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "te", "upgrade"}
 # Needs python3 with mitmproxy 12.x importable (see proxy.proxy_dockerfile).
 DEFAULT_PROXY_BASE_IMAGE = "docker.io/mitmproxy/mitmproxy:12"
 
@@ -60,6 +69,28 @@ class MountSpec:
     target: str
     check_secrets: bool = True
     check_sockets: bool = True
+
+
+@dataclass(frozen=True)
+class CredentialSpec:
+    """A `[credentials.NAME]` table of the user config, validated.
+
+    The real value comes from `source`: ("env", NAME), ("cmd", argv...) or ("file", path).
+    """
+
+    name: str
+    hosts: tuple[str, ...]
+    source: tuple[str, ...]
+    headers: tuple[str, ...] = DEFAULT_CREDENTIAL_HEADERS
+    env: tuple[str, ...] = ()
+    prefix: str | None = None
+    git: bool = False
+    workspaces: tuple[str, ...] = ()  # absolute paths; empty: every workspace
+
+    def applies_to(self, workspace: Path) -> bool:
+        return not self.workspaces or any(
+            workspace == Path(w) or Path(w) in workspace.parents for w in self.workspaces
+        )
 
 
 @dataclass
@@ -118,6 +149,7 @@ class UserConfig:
     tls_passthrough: list[str] = field(default_factory=list)
     # Absolute paths of PEM files with CA certificates the proxy trusts for servers.
     tls_ca_files: list[str] = field(default_factory=list)
+    credentials: list[CredentialSpec] = field(default_factory=list)
     devcontainer_cli: list[str] = field(default_factory=lambda: list(DEFAULT_DEVCONTAINER_CLI))
     # None: no limits (the default); a table, even an empty one, opts in.
     resources: ResourceLimits | None = None
@@ -489,6 +521,7 @@ def parse_user_config(data: TomlTable, where: str = "user config") -> UserConfig
             "workspaces",
             "proxy",
             "tls",
+            "credentials",
             "devcontainer_cli",
             "harness",
             "resources",
@@ -555,7 +588,85 @@ def parse_user_config(data: TomlTable, where: str = "user config") -> UserConfig
         if not path.is_absolute():
             raise SandboxError(f"{where}: [tls] ca_files: {raw!r} must be an absolute path.")
         config.tls_ca_files.append(str(path))
+    for name, table in _table(data, "credentials", where).items():
+        config.credentials.append(_credential(name, table, f"{where} [credentials.{name}]"))
+    variables = [v for c in config.credentials for v in c.env]
+    if duplicates := sorted({v for v in variables if variables.count(v) > 1}):
+        raise SandboxError(f"{where}: credentials share the variables {', '.join(duplicates)}.")
     return config
+
+
+def _credential(name: str, table: object, where: str) -> CredentialSpec:
+    if not _CREDENTIAL_NAME.match(name):
+        raise SandboxError(f"{where}: the name must be lowercase letters, digits, `_` or `-`.")
+    if not isinstance(table, dict):
+        raise SandboxError(f"{where} must be a table.")
+    _only(
+        table,
+        {"hosts", "headers", "env", "value_env", "value_cmd", "value_file", "prefix", "git",
+         "workspaces"},
+        where,
+    )  # fmt: skip
+    hosts = _string_list(table.get("hosts", []), f"{where} hosts")
+    if not hosts:
+        raise SandboxError(f"{where}: hosts must name the hosts that may receive the credential.")
+    headers = _string_list(
+        table.get("headers", list(DEFAULT_CREDENTIAL_HEADERS)), f"{where} headers"
+    )
+    for header in headers:
+        if not _HEADER_NAME.match(header) or header.lower() in _FORBIDDEN_HEADERS:
+            raise SandboxError(f"{where}: {header!r} cannot carry a credential.")
+        if header.lower().startswith("proxy-"):
+            raise SandboxError(f"{where}: {header!r} is for proxies, not for the servers.")
+    if not headers:
+        raise SandboxError(f"{where}: headers must not be empty.")
+    raw_env = table.get("env", [])
+    env = _string_list([raw_env] if isinstance(raw_env, str) else raw_env, f"{where} env")
+    for variable in env:
+        if not _ENV_NAME.match(variable) or RESERVED_ENV.match(variable):
+            raise SandboxError(f"{where}: env {variable!r} is not a variable it can set.")
+    sources = [key for key in ("value_env", "value_cmd", "value_file") if key in table]
+    if len(sources) != 1:
+        raise SandboxError(f"{where}: give exactly one of value_env, value_cmd, value_file.")
+    raw = table[sources[0]]
+    if sources[0] == "value_cmd":
+        argv = shlex.split(raw) if isinstance(raw, str) else _string_list(raw, f"{where} value_cmd")
+        if not argv:
+            raise SandboxError(f"{where}: value_cmd must name a command.")
+        source = ("cmd", *argv)
+    elif not isinstance(raw, str) or not raw:
+        raise SandboxError(f"{where}: {sources[0]} must be a non-empty string.")
+    elif sources[0] == "value_env":
+        source = ("env", raw)
+    else:
+        source = ("file", str(Path(raw).expanduser()))
+    prefix = table.get("prefix")
+    if prefix is not None and not isinstance(prefix, str):
+        raise SandboxError(f"{where}: prefix must be a string.")
+    git = table.get("git", False)
+    if not isinstance(git, bool):
+        raise SandboxError(f"{where}: git must be true or false.")
+    if git and all(host.startswith(".") for host in hosts):
+        raise SandboxError(
+            f"{where}: git = true needs at least one host without a leading dot "
+            "(git's credential helper is only set up for exact hosts)."
+        )
+    workspaces = []
+    for raw_path in _string_list(table.get("workspaces", []), f"{where} workspaces"):
+        path = Path(raw_path).expanduser()
+        if not path.is_absolute():
+            raise SandboxError(f"{where}: workspaces: {raw_path!r} must be an absolute path.")
+        workspaces.append(str(path))
+    return CredentialSpec(
+        name=name,
+        hosts=tuple(dict.fromkeys(parse_allow_entry(h, f"{where} hosts") for h in hosts)),
+        source=source,
+        headers=tuple(dict.fromkeys(headers)),
+        env=tuple(dict.fromkeys(env)),
+        prefix=prefix,
+        git=git,
+        workspaces=tuple(workspaces),
+    )
 
 
 def _passthrough(tls: TomlTable, where: str) -> list[str]:

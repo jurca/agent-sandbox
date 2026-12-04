@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from agent_sandbox.egress import (
+    Credential,
     Event,
     Policy,
     Upstream,
@@ -211,6 +212,7 @@ def test_policy_json_round_trip() -> None:
         clients="172.18.0.0/16",
         passthrough=(".bank.example",),
         trusted_cas="-----BEGIN CERTIFICATE-----\n",
+        credentials=(Credential("gh", ("api.github.com",), ("Authorization",), "ph", "real"),),
     )
     assert Policy.from_json(policy.to_json()) == policy
     assert Policy.from_json(Policy().to_json()) == Policy()
@@ -233,8 +235,8 @@ def test_upstream_authorization() -> None:
 
 
 def test_events() -> None:
-    for outcome in ("refused", "untrusted"):
-        event = Event("example.com", 443, outcome)
+    for outcome, detail in (("refused", ""), ("untrusted", ""), ("misdirected", "gh")):
+        event = Event("example.com", 443, outcome, detail)
         assert parse_event(f"2026-12-04T10:00:00Z {event.line()}\n") == event
     assert parse_event("[10:00:00.000] a mitmproxy warning") is None
     assert parse_event("agent-sandbox-event {not json") is None

@@ -156,6 +156,11 @@ class Observed:
                 message = f"blocked (internal): {host}"
             case "port":
                 message = f"blocked (port {event.port}): {host}"
+            case "misdirected":
+                message = (
+                    f"REFUSED: the placeholder of the credential {event.detail!r} was sent to "
+                    f"{host}: something may be following injected instructions"
+                )
             case "untrusted":
                 message = (
                     f"TLS refused by the client: {host} (it does not use the sandbox's CA "

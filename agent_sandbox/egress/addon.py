@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import ipaddress
 import socket
+from collections.abc import Iterable
 from pathlib import Path
 
 import certifi
@@ -23,7 +24,16 @@ from mitmproxy import connection, ctx, http, tls
 from mitmproxy.net.server_spec import ServerSpec
 from mitmproxy.proxy import server_hooks
 
-from .policy import Event, Upstream, client_allowed, decide, normalize_host, passed_through
+from .inject import Scrubber, carried, swap
+from .policy import (
+    Event,
+    Upstream,
+    client_allowed,
+    decide,
+    host_allowed,
+    normalize_host,
+    passed_through,
+)
 from .tiers import DIRECT_PORT, PROXY_DIR, Tiers
 
 POLL_SECONDS = 0.5
@@ -36,6 +46,15 @@ REASONS = {
     "internal": "is on the internal network, which stays closed with --allow-all",
     "port": "is on a port the proxy does not tunnel to (see [proxy] connect_ports)",
 }
+
+
+INJECTED = "agent-sandbox.injected"  # flow metadata: the (real, placeholder) pairs it got
+
+
+def _replace_all(value: str, pairs: Iterable[tuple[str, str]]) -> str:
+    for old, new in pairs:
+        value = swap(value, old, new)
+    return value
 
 
 def stream_request(flow: http.HTTPFlow) -> None:
@@ -113,15 +132,60 @@ class Gate:
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         stream_request(flow)
-        if flow.request.scheme != "http":
-            return  # inside a tunnel: decided at its CONNECT
-        flow.request.headers.pop("Proxy-Authorization", None)
-        upstream = self._route(flow, connect=False)
-        if upstream is not None and (auth := upstream.authorization()):
-            flow.request.headers["Proxy-Authorization"] = auth
+        if flow.request.scheme == "http":  # in a tunnel, it was decided at the CONNECT
+            flow.request.headers.pop("Proxy-Authorization", None)
+            upstream = self._route(flow, connect=False)
+            if flow.response is not None:
+                return
+            if upstream is not None and (auth := upstream.authorization()):
+                flow.request.headers["Proxy-Authorization"] = auth
+        self._inject(flow)
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
-        stream_response(flow)
+        assert flow.response
+        pairs: tuple[tuple[str, str], ...] = flow.metadata.get(INJECTED, ())
+        if not pairs:
+            stream_response(flow)
+            return
+        # The server may echo what it got: the sandbox must not see the real values.
+        headers = flow.response.headers
+        for name in dict.fromkeys(headers.keys()):
+            values = headers.get_all(name)
+            scrubbed = [_replace_all(value, pairs) for value in values]
+            if scrubbed != values:
+                headers.set_all(name, scrubbed)
+        flow.response.stream = Scrubber(pairs)
+
+    def _inject(self, flow: http.HTTPFlow) -> None:
+        """Swap placeholders for real values, in the credential's headers of HTTPS requests to
+        its hosts; refuse a request that carries a placeholder anywhere else."""
+        policy = self.tiers.policy
+        if policy is None or not policy.credentials:
+            return
+        request = flow.request
+        texts = [request.url, *(value for _, value in request.headers.items(multi=True))]
+        found = carried(policy.credentials, texts)
+        host = normalize_host(request.host)
+        for credential in found:
+            if request.scheme != "https" or not host_allowed(credential.hosts, host):
+                print(Event(host, request.port, "misdirected", credential.name).line(), flush=True)
+                self._refuse(
+                    flow, 403, f"the placeholder of the credential {credential.name!r} may "
+                    "only be sent to its own hosts, over HTTPS; this request was not sent",
+                )  # fmt: skip
+                return
+        injected: list[tuple[str, str]] = []
+        for credential in found:
+            for name in credential.headers:
+                values = request.headers.get_all(name)
+                swapped = [swap(v, credential.placeholder, credential.value) for v in values]
+                if swapped != values:
+                    request.headers.set_all(name, swapped)
+                    injected.append((credential.value, credential.placeholder))
+        if injected:
+            flow.metadata[INJECTED] = tuple(dict.fromkeys(injected))
+            # Compressed responses could not be scrubbed of echoed real values.
+            request.headers["Accept-Encoding"] = "identity"
 
     def http_connect_upstream(self, flow: http.HTTPFlow) -> None:
         """The CONNECT we send to the host's proxy (not to the direct helper)."""

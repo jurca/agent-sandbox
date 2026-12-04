@@ -232,8 +232,8 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
 (`per-workspace` or a shared name), `harness` (tried before the project's list),
 `[workspaces."/abs/path"]` overrides (`git`, `state_volume`, `harness`), `[proxy] base_image`,
 `[tls] ca_files` (absolute or `~` paths of PEM files with CA certificates, e.g. a company's
-internal CA) and `[tls] passthrough` (added to the project's list), `devcontainer_cli` (command
-list, default `["devcontainer"]`).
+internal CA) and `[tls] passthrough` (added to the project's list), `[credentials.NAME]` (§5,
+"Credentials"), `devcontainer_cli` (command list, default `["devcontainer"]`).
 Shared state volumes belong to no single workspace: `rm --state` and `prune` keep them (with a note)
 and `ls` does not list them.
 Env overrides: `AGENT_SANDBOX_CONFIG_DIR`, `_STATE_DIR`, `_RUNTIME_DIR`, `AGENT_SANDBOX_ALLOW_ROOTFUL`.
@@ -341,8 +341,9 @@ running are not interrupted and keep the access until the user restarts.
   through the helper. Only clients on the sandbox network may use the gate.
 - The proxy reports every decision as an `agent-sandbox-event {"host", "port", "outcome"}` line on
   stdout, i.e. the container log; outcomes are `allowed`, `refused` (not allowlisted), `denied`
-  (denylist), `internal` (allow-all), `port` and `untrusted` (after `allowed`: the client refused
-  the proxy's certificate). mitmproxy's own output is limited to warnings.
+  (denylist), `internal` (allow-all), `port`, `untrusted` (after `allowed`: the client refused
+  the proxy's certificate) and `misdirected` (a credential's placeholder to the wrong place;
+  `detail` names the credential). mitmproxy's own output is limited to warnings.
 - The proxy container runs as `nobody` (65534) with all capabilities dropped and `no-new-privileges`;
   on rootless engines that is a sub-uid owning nothing on the host. Its root filesystem stays
   writable because `cp` refuses read-only ones and does not reach a tmpfs; `/tmp` (the CA key)
@@ -359,6 +360,52 @@ running are not interrupted and keep the access until the user restarts.
   The upstream proxy host is intentionally NOT added to the allowlist (it is not a request target
   and doing so would allow tunnelling through it).
 - The workspace container does not inherit host proxy variables.
+
+### Credentials
+
+Tokens the agent uses without seeing them (microsandbox's idea). The agent can do anything a
+token allows on its hosts, including irreversible, destructive actions, actions that run up
+unexpectedly high bills, and actions that harm the user or their public image; what the design
+prevents is the value leaving for another host. The docs (`help credentials`) and the first use
+in each workspace say so plainly and ask for narrowly scoped tokens.
+
+- Configuration: user config only (`.agent-sandbox/` is written by commits, and one careless
+  approval must not send a real token to a new host). `[credentials.NAME]` (lowercase name) has
+  `hosts` (allowlist syntax, required), exactly one of `value_env`, `value_cmd` (a string split
+  like a shell, or a list; 30 s timeout) and `value_file`, `headers` (default
+  `["Authorization"]`; never `Host`, framing or `Proxy-*` headers), `env` (variables that get the
+  placeholder; never the toolkit's own, those of `[env]`, or another credential's), `git`,
+  `prefix` and `workspaces` (paths whose workspaces, including those below, get it; default
+  all). A `value_env` passed into the sandbox by `[env] pass`, and a host in `[tls]
+  passthrough`, are refused.
+- Placeholders: the token's public prefix (a known list such as `ghp_`, `github_pat_`,
+  `sk-ant-api03-`, `glpat-`, `xoxb-`, or `prefix`), then random characters (`secrets`) of the
+  kinds the rest uses (lower case, upper case, digits, each other character seen; all-hex stays
+  hex), the same length. No checksums are imitated and nothing else is derived from the value;
+  at least 12 random characters are required, so that a placeholder is never found in traffic
+  by chance. They are made at the first use and kept per workspace in
+  `$XDG_STATE_HOME/agent-sandbox/credentials/<id>.json` (0600), surviving restarts, `recreate`
+  and token rotation; `rm --state` forgets them. The first use prints the warning above.
+- Real values are read at every start (and by `net`), and travel in the tier policies, like the
+  upstream proxy's credentials: the CLI's memory and the proxy container only.
+- The sandbox gets the placeholders in the `env` variables of every exec, and, with `git =
+  true`, from a git credential helper for each exact host (`GIT_CONFIG_*`: an empty helper
+  first, dropping those of the image or home, then one answering `get` with `x-access-token`
+  and the placeholder).
+- The gate checks every request's URL and header values (also decoded Basic credentials) for
+  placeholders. A request carrying one to a host outside the credential's `hosts`, or over
+  plain HTTP, is refused with a 403 naming the credential, and logged as `misdirected`. Otherwise
+  the placeholder is replaced in the credential's headers (as it is, or inside Basic
+  credentials, which is what git sends); elsewhere it stays as it is.
+- Responses to a request that got a real value have it replaced with the placeholder in their
+  headers and body (the same length, so `Content-Length` holds). The body is scrubbed as it
+  streams: only a tail that could start a real value is held back until the next chunk, so
+  server-sent events are not delayed. Such requests ask for `Accept-Encoding: identity`, since
+  compressed echoes could not be scrubbed. Request bodies and WebSocket messages are not checked.
+- `misdirected` refusals are shown live by `net`; outside `net` nobody watches the log, so every
+  start reads the proxy log since the previous one and warns (prompt injection is the likely
+  cause). `status` lists the credentials, where they go, and their hosts no allowlist
+  covers (they are not added on their own).
 
 ### `agent-sandbox net DURATION [--allow HOST]... [--allow-all] [--extend] | --stop`
 
@@ -685,7 +732,10 @@ secrets already committed, unless the history check finds them: the agent can re
 - Unit tests (pytest, no engine): config parsing/validation, durations, allowlist and NO_PROXY parsing,
   tier policies and the proxy's decisions (routes, allow-all, the denylist), the policy files and
   tier switching, the mitmproxy addons (with mitmproxy's test helpers: pass-through, untrusted
-  clients, trusted CAs), proxy event parsing, the workspace's CA bundle (parts, caching, symlinked
+  clients, trusted CAs, credential injection and refusals), placeholders in requests and
+  scrubbing of streamed bodies, credentials (configuration, placeholders and their store, value
+  sources, conflicts, the git helper as git runs it, the warning at the next start), proxy event
+  parsing, the workspace's CA bundle (parts, caching, symlinked
   system bundles), derived tag naming, spec hashing,
   uid-map arithmetic, symmetric ACLs, the reclaim walk, the reclaim `chown` ids and its no-op when
   the sandbox user is the host user, mount validation, socket scan, approval (trees, binary files,
@@ -702,7 +752,9 @@ secrets already committed, unless the history check finds them: the agent can re
   sandbox stays writable on the host, `repair` reclaims a sub-uid-owned file the host cannot write,
   read-only `.git`, tiers via `CONNECT`/`GET` through `/dev/tcp/proxy/8888`, HTTPS decrypted with
   the proxy's CA (curl and Python trust it, a pass-through host keeps its own certificate, a
-  restarted proxy's new CA reaches the bundle), `net` expiry/extend/stop/SIGKILL, allow-all, promotion,
+  restarted proxy's new CA reaches the bundle), credentials (a local HTTPS echo server gets the
+  real token while the sandbox sees the placeholder echoed back, git's helper answers with it,
+  another host refuses it and the next start warns), `net` expiry/extend/stop/SIGKILL, allow-all, promotion,
   approval, drift/recreate, sockets, rm/ls/prune, clone, linked worktree, shared state volume, derived
   image on Alpine, host-path working directory, protected paths read-only and created empty on the
   host, isolated volumes hiding the host copy, owned by the user and surviving `recreate`, `/tmp`

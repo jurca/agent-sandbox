@@ -20,7 +20,7 @@ from .config import (
     load_project_config,
     load_user_config,
 )
-from .egress import PROXY_UID
+from .egress import PROXY_UID, narrower, overlaps
 from .engine import Engine, Inspected, probe_engines
 from .images import host_uid_for, parse_uid_map
 from .mounts import has_workspace_acl, scan_for_root_files
@@ -271,6 +271,14 @@ def status(ctx: Context) -> None:
     if state:
         extra = f", {format_duration(deadline - time.time())} left" if deadline else ""
         print(f"network:    {state} tier{extra}")
+    for spec in ctx.credential_specs:
+        given = [*spec.env, *(["git"] if spec.git else [])]
+        print(
+            f"credential: {spec.name} -> {', '.join(spec.hosts)}"
+            + (f" (as {', '.join(given)})" if given else "")
+        )
+        if closed := unlisted_hosts(ctx, spec.hosts):
+            print(f"            not in allow.base or allow.extra: {', '.join(closed)}")
     info = engine.inspect("container", project.workspace_container)
     if info:
         labels = info.get("Config", {}).get("Labels") or {}
@@ -290,6 +298,19 @@ def status(ctx: Context) -> None:
         current = setup.session(ctx)
         done = setup.create_done(ctx, current, setup.plan_for(ctx, current))
         print(f"setup:      {'done' if done else 'pending (runs before the next harness start)'}")
+
+
+def unlisted_hosts(ctx: Context, hosts: tuple[str, ...]) -> list[str]:
+    """Credential hosts no allowlist file covers entirely (they are not added on their own)."""
+    try:
+        base, extra = proxyctl.read_allowlists(ctx.project)
+    except SandboxError:
+        return []
+    return [
+        host
+        for host in hosts
+        if not any(overlaps(host, e) and narrower(host, e) == host for e in [*base, *extra])
+    ]
 
 
 def mounts_state(ctx: Context, home: str | None) -> tuple[bool, str]:
