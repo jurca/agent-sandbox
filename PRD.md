@@ -42,9 +42,9 @@ Key properties:
   agent may be exposed to manipulation by managing a network domain allowlist, and what a
   manipulated agent can reach: the allowlisted model APIs normally, more only for a limited time
   the user opened.
-- The container sits on an **internal network** (no route out). Its only way out is a tinyproxy
-  container with an allowlist. Blocking the internal network (10.0.0.0/8) by default is required
-  by security policy.
+- The container sits on an **internal network** (no route out). Its only way out is a proxy
+  container (mitmproxy) with an allowlist. Blocking the internal network (10.0.0.0/8) by default is
+  required by security policy.
 - Rootless engines are preferred; rootful is supported with an explicit opt-in, since its
   isolation is weaker: root in the sandbox is root on the host (a root shell can, for one, leave
   setuid files in the workspace).
@@ -69,7 +69,7 @@ Per workspace (identified by `<dirname>-<8 hex of sha256(abs path)>`, called `<i
 | Resource | Name | Purpose |
 |---|---|---|
 | workspace container | `agent-sandbox-<id>` | `sleep infinity`, `--init`, non-root user, internal network only |
-| proxy container | `agent-sandbox-<id>-proxy` | tinyproxy + supervisor as `nobody`, no host mounts, on the internal and the default network; stateless, replaced when its image changes |
+| proxy container | `agent-sandbox-<id>-proxy` | two mitmproxy processes (the gate and a direct egress helper) with our addons, as `nobody`, no host mounts, on the internal and the default network; stateless, replaced when its image changes |
 | network | `agent-sandbox-<id>-net` | `--internal`; proxy has alias `proxy` |
 | state volumes | `agent-sandbox-state-<id>-<path>` | harness state, one volume per configured path |
 | isolated volumes | `agent-sandbox-isolated-<id>-<path>-<6 hex of sha256(path)>` | the sandbox's own copy of an isolated workspace path (the hash keeps `.venv` and `venv` apart) |
@@ -78,7 +78,7 @@ Per workspace (identified by `<dirname>-<8 hex of sha256(abs path)>`, called `<i
 | devcontainer image | `localhost/agent-sandbox/<user>-<id>-devcontainer:<hash of .devcontainer/>` | `devcontainer build` result, the base when `[devcontainer] enabled`; per user, as `${localEnv:...}` can reach the build |
 | devcontainer user image | `localhost/agent-sandbox/<user>-<id>-user:<hash of .devcontainer/>` | the devcontainer image plus the host user (the remote user given the host uid) |
 | extended image | `localhost/agent-sandbox/<user>-<id>-extended:<hash>` | `.agent-sandbox/Dockerfile` on top of the user image |
-| proxy image | `localhost/agent-sandbox/tinyproxy:<hash>` | tinyproxy built locally from a configurable base (default public `alpine:3`) |
+| proxy image | `localhost/agent-sandbox/proxy:<hash>` | the `egress` package (policy, addons, entry point) on a configurable base that provides `python3` with mitmproxy 12.x (default public `docker.io/mitmproxy/mitmproxy:12`); the hash covers the Dockerfile and the package sources |
 
 Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec/...`) so `ls`,
 `prune` and `rm NAME` work across engines.
@@ -201,7 +201,8 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
   `[workspace] secrets`, `secrets_except` and `secrets_history_depth` (section 8, "Secret files"),
   `[[mounts]]` (`source`, `target` defaulting to `source`, always read-only), `[state] paths`
   (default `.claude`, `.copilot`, `.local/share/opencode`, `.config/opencode`,
-  `.cache/pre-commit`), `[proxy] base_image`, `[setup] create`/`start`. Unknown keys are errors.
+  `.cache/pre-commit`), `[proxy] base_image` and `connect_ports` (ports CONNECT tunnels may go to,
+  default `[443]`), `[setup] create`/`start`. Unknown keys are errors.
 - Workspace paths (`protected`, `isolated`) are relative to the workspace root and normalised
   (`./x/` -> `x`); absolute paths, `..`, `.`, anything under `.git` or `.agent-sandbox` (already
   read-only) and a path that is protected and isolated at once (equal or nested) are errors.
@@ -210,8 +211,8 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
   `target` is absolute or starts with `~` / `{home}` (the container home, expanded when planning
   the container, because it is only known from the image). Typical use: `source =
   "~/.agents/skills"` with the target defaulting to the same `~` path.
-- `tinyproxy.conf`: static settings only (Timeout, ConnectPort...). The toolkit generates Port, Allow,
-  Filter*, Upstream, Log*, PidFile and rejects those directives here.
+- `tinyproxy.conf` (before 0.4.0: static tinyproxy settings) is refused with a hint to delete it;
+  its `ConnectPort` lines become `[proxy] connect_ports`.
 - `allow.base`, `allow.extra`: one host per line, `#` comments. `host` matches exactly; `.host`
   matches the host and all subdomains; no wildcards, no ports.
 - `deny`: same syntax; hosts the proxy always refuses (see §5). No allowlist entry (nor `--allow`
@@ -219,7 +220,7 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
   offending entries. A wider allowlist entry may cover a denied host, which stays closed. An old
   `block` file (the name before 0.4.0) is refused with a hint to rename it, since ignoring it would
   open its hosts.
-- `init --image IMG [--force]` writes all five files (allow.base lists the required hosts of all
+- `init --image IMG [--force]` writes all four files (allow.base lists the required hosts of all
   supported harnesses, optional ones commented out) and records approval.
 
 ### User: `~/.config/agent-sandbox/config.toml` (never in the repo)
@@ -275,36 +276,54 @@ running are not interrupted and keep the access until the user restarts.
   - **base**: `allow.base` (model APIs, login).
   - **net**: base + `allow.extra` + `--allow` hosts (or allow-all), active only while a deadline file
     in the future exists.
-- The proxy has no host mount. The CLI pushes the tier configs and filters, `deadline` (epoch
-  seconds) and `reload` (a nonce) into `/var/lib/asb` with `engine cp` from a tar stream that sets
-  owner `nobody` and mode `0600`; creation is `create`, push, `start`. A supervisor shell loop inside
-  the container switches tiers by copying the tier config over `active.conf` and sending `SIGUSR1`
-  (reloads config and filter without dropping connections) when the deadline passes or the nonce
-  changes, and reports `<tier> <nonce>` in `state`, which the CLI reads with `exec`. The CLI keeps a
-  host copy of the deadline for itself and renders the countdown; the container enforces the
-  deadline, so a killed CLI still ends the session on time. Established tunnels finish naturally.
-- `cp` writes files in place, so pushes are ordered (filters before configs, configs before
-  `deadline`/`reload`) and every tier config ends with a marker line: the supervisor never loads one
-  without it (a config cut before its `Filter` lines would allow everything). A (re)started proxy
-  begins on the base tier.
-- Filtering uses tinyproxy `Filter` (ERE, default deny) generated from the allowlists; only
-  `ConnectPort 443` by default. Tinyproxy filters by name, never by resolved IP; names resolving into
-  10.x are accepted when allowlisted (explicit user decision).
-- Denylist (`deny`): its entries are null-routed (`Upstream http 0.0.0.0:0 "<spec>"`) after all
-  other `Upstream` rules in every tier, so they win in allow-all mode and over a wider allowlist
-  entry that the filter lets through. Hosts the denylist covers are reported live as
-  `blocked (denylist)` and never offered for `allow.extra`.
+- The proxy is mitmproxy (replacing tinyproxy in 0.4.0, which could not grow into credential
+  injection or path rules). It decrypts nothing yet: every CONNECT tunnel is passed through, and
+  decisions are made per CONNECT (host and port) and per plain HTTP request (host).
+- The proxy has no host mount. The CLI pushes one policy per tier (`base.json`, `net.json`: the
+  allowlist, allow-all, the denylist, `NO_PROXY`, the upstream with its credentials, the CONNECT
+  ports and the client network), `deadline` (epoch seconds) and `reload` (a nonce) into
+  `/var/lib/asb` with `engine cp` from a tar stream that sets owner `nobody` and mode `0600`;
+  creation is `create`, push, `start`. The gate's addon checks these files every half second,
+  switches tiers when the deadline passes or the nonce changes (without dropping connections), and
+  reports `<tier> <nonce>` in `state`, which the CLI reads with `exec`. The CLI keeps a host copy
+  of the deadline for itself and renders the countdown; the container enforces the deadline, so a
+  killed CLI still ends the session on time. Established tunnels finish naturally.
+- `cp` writes files in place, so a policy is only used once it parses as complete JSON (a cut file
+  never does); until then the previous one stays active. Pushes are ordered (policies before
+  `deadline`/`reload`). A (re)started proxy deletes `deadline` and `state` and refuses everything
+  until it has loaded the base tier.
+- Decisions, in this order: a CONNECT to a port outside `[proxy] connect_ports` (default 443) is
+  refused; a denylisted host is refused in every tier and mode; without allow-all, a host no
+  allowlist entry covers is refused. Refusals are `403` responses that name the reason. Hosts are
+  matched by name, never by resolved IP; names resolving into 10.x are accepted when allowlisted
+  (explicit user decision). IPv4 literals in the forms `inet_aton` accepts (`127.1`, `2130706433`)
+  are normalised to dotted quads first, so they cannot pass for names.
+- Routes: mitmproxy cannot send one tunnel directly and the next through an upstream proxy from
+  the same listener, and refuses to connect to its own listeners. So the container runs two
+  mitmproxy processes: the **gate** (upstream mode, port 8888, the policy) picks each connection's
+  upstream itself, either the host proxy or the **direct helper** (regular mode on the container's
+  loopback, port 8889, no policy, never decrypts). The helper only serves loopback clients and
+  refuses destinations that resolve to loopback or the unspecified address (a name such as
+  `localtest.me` would otherwise tunnel back into the helper and around the gate); it connects to
+  the address it checked, not to a second lookup's answer. Without a host proxy, everything goes
+  through the helper. Only clients on the sandbox network may use the gate.
+- The proxy reports every decision as an `agent-sandbox-event {"host", "port", "outcome"}` line on
+  stdout, i.e. the container log; outcomes are `allowed`, `refused` (not allowlisted), `denied`
+  (denylist), `internal` (allow-all) and `port`. mitmproxy's own output is limited to warnings.
 - The proxy container runs as `nobody` (65534) with all capabilities dropped and `no-new-privileges`;
   on rootless engines that is a sub-uid owning nothing on the host. Its root filesystem stays
   writable because `cp` refuses read-only ones and does not reach a tmpfs. Upstream proxy
-  credentials only exist in the CLI's memory and inside the proxy container.
+  credentials only exist in the CLI's memory and inside the proxy container. The image's
+  `--prepare` step checks the mitmproxy major version and creates `/var/lib/asb`; every
+  instruction uses the exec form, so the base image needs no shell (`doctor` runs `python3`).
 - Host proxy environment is read at every start: `https_proxy` > `HTTPS_PROXY` > `http_proxy` >
-  `HTTP_PROXY` becomes `Upstream http|socks5 [user:pass@]host:port` (https:// proxies rejected; a
-  differing HTTP/HTTPS pair warns and uses HTTPS). `NO_PROXY` entries become `Upstream none` rules
-  (bare/`.suffix`/`*.suffix` -> suffix incl. the host itself; IPv4 and CIDR kept; ports and IPv6
-  ignored with a warning; `*` = no upstream). Last matching rule wins, so order matters. The upstream
-  proxy host is intentionally NOT added to the allowlist (it is not a request target and doing so
-  would allow tunnelling through it).
+  `HTTP_PROXY` becomes the upstream, an `http://` or `https://` proxy with optional credentials
+  (SOCKS proxies are rejected; a differing HTTP/HTTPS pair warns and uses HTTPS). The gate adds
+  `Proxy-Authorization` to the CONNECT requests and plain HTTP requests it sends there, and removes
+  any the sandbox sent. `NO_PROXY` entries go directly (bare/`.suffix`/`*.suffix` -> suffix incl.
+  the host itself; IPv4 and CIDR kept; ports and IPv6 ignored with a warning; `*` = no upstream).
+  The upstream proxy host is intentionally NOT added to the allowlist (it is not a request target
+  and doing so would allow tunnelling through it).
 - The workspace container does not inherit host proxy variables.
 
 ### `agent-sandbox net DURATION [--allow HOST]... [--allow-all] [--extend] | --stop`
@@ -314,13 +333,15 @@ running are not interrupted and keep the access until the user restarts.
   hosts outside the allowlists). Ends on expiry, Ctrl-C, SIGTERM/SIGHUP (and by the container watchdog
   on SIGKILL). A second concurrent session is refused unless `--extend`.
 - `--allow-all`: prints a warning, needs a TTY and a y/N. Internal network stays closed as far as
-  tinyproxy can tell: hosts from the host `NO_PROXY` and all private/loopback/link-local/CGNAT IP
-  literals are null-routed (`Upstream http 0.0.0.0:0 "<spec>"`). Where an allowlist entry overlaps one
-  of those, only the overlap (the narrower of the two specs) gets its normal route back: direct if it
-  is within `NO_PROXY` or there is no upstream, otherwise the upstream proxy. Internal names are only
-  recognised through `NO_PROXY`.
-- Tinyproxy logs at `Connect` level to stderr, i.e. the container log (bounded: json-file 2x10 MB,
-  podman k8s-file 10 MB); the CLI follows it with `logs --follow --since` (hostnames only).
+  the proxy can tell: hosts from the host `NO_PROXY`, `.localhost` and all
+  private/loopback/link-local/CGNAT IP literals are refused (`internal`) unless an allowlist entry
+  covers the host; such a host takes its normal route: direct if it is within `NO_PROXY` or there
+  is no upstream, otherwise the upstream proxy. Internal names are only recognised through
+  `NO_PROXY`.
+- The proxy's events go to the container log (bounded: json-file 2x10 MB, podman k8s-file 10 MB);
+  the CLI follows it with `logs --follow --since` and reports each host once per outcome:
+  `blocked`, `blocked (denylist)`, `blocked (internal)`, `blocked (port N)` and, in allow-all,
+  `outside allowlists`.
 - After a session, hosts that were blocked (or accessed outside allowlists in allow-all), except
   denylisted ones, are listed with counts and the user may append them to `allow.extra` (`y`, `N`
   or `s`elect each); the approval snapshot is updated.
@@ -628,7 +649,9 @@ secrets already committed, unless the history check finds them: the agent can re
 ## 10. Testing
 
 - Unit tests (pytest, no engine): config parsing/validation, durations, allowlist and NO_PROXY parsing,
-  Upstream/Filter generation incl. allow-all ordering, log parsing, derived tag naming, spec hashing,
+  tier policies and the proxy's decisions (routes, allow-all, the denylist), the policy files and
+  tier switching, the mitmproxy addons (with mitmproxy's test helpers), proxy event parsing, derived
+  tag naming, spec hashing,
   uid-map arithmetic, symmetric ACLs, the reclaim walk, the reclaim `chown` ids and its no-op when
   the sandbox user is the host user, mount validation, socket scan, approval (trees, binary files,
   old snapshots), argument parsing, probe parsing, devcontainer metadata (remote user, not-applied

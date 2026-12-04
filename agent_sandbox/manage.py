@@ -17,10 +17,10 @@ from .config import (
     CONFIG_FILE,
     DENY_FILE,
     PROJECT_DIR,
-    PROXY_CONF_FILE,
     load_project_config,
     load_user_config,
 )
+from .egress import PROXY_UID
 from .engine import Engine, Inspected, probe_engines
 from .images import host_uid_for, parse_uid_map
 from .mounts import has_workspace_acl, scan_for_root_files
@@ -35,7 +35,6 @@ from .project import (
     Project,
     make_id,
 )
-from .proxy import PROXY_UID
 from .sandbox import (
     NESTED_CONSEQUENCES,
     Context,
@@ -61,7 +60,6 @@ def init_project(project: Project, image: str, *, force: bool = False) -> list[P
     target = project.root / PROJECT_DIR
     files = {
         CONFIG_FILE: templates.render_config(image),
-        PROXY_CONF_FILE: templates.TINYPROXY_CONF,
         ALLOW_BASE_FILE: templates.ALLOW_BASE,
         ALLOW_EXTRA_FILE: templates.ALLOW_EXTRA,
         DENY_FILE: templates.DENY,
@@ -339,6 +337,15 @@ printf 'Label:\t%s\n' "$label"
 """
 
 
+# The confinement of the proxy, whose base image only promises python3, and its user id.
+_PROXY_STATUS_PY = r"""
+import os
+with open("/proc/self/status") as status:
+    print("".join(l for l in status if l.startswith(("Seccomp:", "NoNewPrivs:", "CapEff:"))))
+print("Euid:", os.geteuid())
+"""
+
+
 def parse_proc_status(text: str) -> dict[str, str]:
     fields: dict[str, str] = {}
     for line in text.splitlines():
@@ -494,9 +501,12 @@ def doctor(ctx: Context) -> int:
         status.get("Label", ""), engine.security_modules(), rootless=engine.rootless
     )
     report(level == "ok", text, warn=level == "warn")
-    proxy = engine.run("exec", project.proxy_container, "sh", "-c", _SECURITY_SCRIPT, check=False)
-    report(*process_confinement("the proxy", parse_proc_status(proxy.stdout)))
-    proxy_uid = engine.run("exec", project.proxy_container, "id", "-u", check=False).stdout.strip()
+    proxy = engine.run(
+        "exec", project.proxy_container, "python3", "-c", _PROXY_STATUS_PY, check=False
+    )
+    proxy_status = parse_proc_status(proxy.stdout)
+    report(*process_confinement("the proxy", proxy_status))
+    proxy_uid = proxy_status.get("Euid", "")
     proxy_mounts = (engine.inspect("container", project.proxy_container) or {}).get("Mounts")
     report(
         proxy_uid == str(PROXY_UID) and not proxy_mounts,

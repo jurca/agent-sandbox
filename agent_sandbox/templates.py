@@ -77,15 +77,6 @@ paths = [".claude", ".copilot", ".local/share/opencode", ".config/opencode", ".c
 # start = []
 """
 
-TINYPROXY_CONF = """\
-# Static tinyproxy settings. agent-sandbox generates the port, client ACL, logging,
-# filtering and upstream directives itself; hosts belong in allow.base / allow.extra.
-Timeout 600
-MaxClients 100
-DisableViaHeader Yes
-ConnectPort 443
-"""
-
 ALLOW_BASE = """\
 # Hosts the sandbox can always reach (model APIs and login). One per line.
 #   example.com     matches exactly that host

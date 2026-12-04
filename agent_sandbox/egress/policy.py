@@ -1,0 +1,240 @@
+"""The egress policy: which hosts a tier lets through, and by which route.
+
+The CLI builds a `Policy` per tier and pushes it as JSON; the proxy container decides every
+request with `decide`. The proxy reports each decision as an `Event` line in its log, which
+the CLI follows. Standard library only: this module runs on both sides.
+"""
+
+from __future__ import annotations
+
+import base64
+import ipaddress
+import json
+import socket
+from collections.abc import Iterable, Sequence
+from dataclasses import asdict, dataclass
+from typing import Literal
+
+# Ranges that allow-all mode keeps closed. Only IP-literal targets are matched against these;
+# names are never resolved.
+PRIVATE_CIDRS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "0.0.0.0/8",
+)
+
+Outcome = Literal["allowed", "refused", "denied", "internal", "port"]
+OUTCOMES: tuple[Outcome, ...] = ("allowed", "refused", "denied", "internal", "port")
+EVENT_PREFIX = "agent-sandbox-event "
+
+
+# --- host specs -------------------------------------------------------------------------
+# A spec is `host` (exactly that host), `.host` (the host and its subdomains), an IPv4
+# address, or (in NO_PROXY) an IPv4 network.
+
+
+def normalize_host(host: str) -> str:
+    """Lower case, without brackets or a trailing dot. IPv4 literals in any form inet_aton
+    accepts (`127.1`, `2130706433`, `0x7f.0.0.1`) become dotted quads, so they cannot slip
+    past the checks for private ranges."""
+    host = host.strip("[]").lower().rstrip(".")
+    if host and all(c in "0123456789abcdefx." for c in host) and not _is_ipv4(host):
+        try:
+            return socket.inet_ntoa(socket.inet_aton(host))
+        except OSError:
+            pass
+    return host
+
+
+def _is_ipv4(text: str) -> bool:
+    try:
+        ipaddress.IPv4Address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def network(spec: str) -> ipaddress.IPv4Network | None:
+    try:
+        return ipaddress.IPv4Network(spec, strict=False)
+    except ValueError:
+        return None
+
+
+def host_allowed(entries: Iterable[str], host: str) -> bool:
+    host = host.lower().rstrip(".")
+    for entry in entries:
+        if entry.startswith("."):
+            if host == entry[1:] or host.endswith(entry):
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+def overlaps(a: str, b: str) -> bool:
+    net_a, net_b = network(a), network(b)
+    if net_a is not None or net_b is not None:
+        return net_a is not None and net_b is not None and net_a.overlaps(net_b)
+    suffix_a, suffix_b = a.startswith("."), b.startswith(".")
+    body_a, body_b = a.lstrip("."), b.lstrip(".")
+    if not suffix_a and not suffix_b:
+        return body_a == body_b
+    if suffix_a and not suffix_b:
+        return body_b == body_a or body_b.endswith(f".{body_a}")
+    if suffix_b and not suffix_a:
+        return body_a == body_b or body_a.endswith(f".{body_b}")
+    return body_a == body_b or body_a.endswith(f".{body_b}") or body_b.endswith(f".{body_a}")
+
+
+def narrower(a: str, b: str) -> str:
+    """Of two overlapping specs, the one that is contained in the other."""
+    net_a, net_b = network(a), network(b)
+    if net_a is not None and net_b is not None:
+        return a if net_a.prefixlen >= net_b.prefixlen else b
+    if not a.startswith("."):
+        return a
+    if not b.startswith("."):
+        return b
+    return a if len(a) >= len(b) else b
+
+
+def is_internal(host: str, no_proxy: Sequence[str] = ()) -> bool:
+    """Hosts that allow-all mode keeps closed: private IP literals, localhost and NO_PROXY."""
+    host = normalize_host(host)
+    return any(overlaps(host, spec) for spec in (*PRIVATE_CIDRS, ".localhost", *no_proxy))
+
+
+# --- policy -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Upstream:
+    """The host's proxy (HTTP_PROXY/HTTPS_PROXY), which the proxy forwards through."""
+
+    scheme: str  # "http" or "https"
+    host: str
+    port: int
+    user: str | None = None
+    password: str | None = None
+
+    def authorization(self) -> str | None:
+        """The Proxy-Authorization header value, if the URL has credentials."""
+        if self.user is None:
+            return None
+        token = base64.b64encode(f"{self.user}:{self.password or ''}".encode()).decode()
+        return f"Basic {token}"
+
+
+@dataclass(frozen=True)
+class Policy:
+    """One tier. Without `allow_all`, only hosts in `allowlist` are let through."""
+
+    allowlist: tuple[str, ...] = ()
+    allow_all: bool = False
+    denylist: tuple[str, ...] = ()
+    no_proxy: tuple[str, ...] = ()  # hosts reached directly even when there is an upstream
+    upstream: Upstream | None = None  # None: every host is reached directly
+    connect_ports: tuple[int, ...] = (443,)
+    clients: str | None = None  # the network allowed to use the proxy (None: any)
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=1) + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> Policy:
+        """Raises ValueError for anything but a complete policy (e.g. a half-written file)."""
+        try:
+            data = json.loads(text)
+            upstream = data["upstream"]
+            return cls(
+                allowlist=tuple(_strings(data["allowlist"])),
+                allow_all=_bool(data["allow_all"]),
+                denylist=tuple(_strings(data["denylist"])),
+                no_proxy=tuple(_strings(data["no_proxy"])),
+                upstream=None if upstream is None else Upstream(**upstream),
+                connect_ports=tuple(int(port) for port in data["connect_ports"]),
+                clients=None if data["clients"] is None else str(data["clients"]),
+            )
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"not a complete policy: {exc}") from exc
+
+
+def _strings(value: object) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise TypeError("expected a list of strings")
+    return value
+
+
+def _bool(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError("expected a boolean")
+    return value
+
+
+@dataclass(frozen=True)
+class Verdict:
+    outcome: Outcome
+    upstream: Upstream | None = None  # for an allowed request: None means directly
+
+
+def decide(policy: Policy, host: str, port: int, *, connect: bool) -> Verdict:
+    """The verdict for a request to `host:port` (a CONNECT tunnel, or a plain HTTP request).
+
+    The denylist wins over everything. In allow-all mode, internal hosts stay closed unless an
+    allowlist entry names them.
+    """
+    host = normalize_host(host)
+    if connect and port not in policy.connect_ports:
+        return Verdict("port")
+    if host_allowed(policy.denylist, host):
+        return Verdict("denied")
+    listed = host_allowed(policy.allowlist, host)
+    if policy.allow_all:
+        if not listed and is_internal(host, policy.no_proxy):
+            return Verdict("internal")
+    elif not listed:
+        return Verdict("refused")
+    direct = policy.upstream is None or any(overlaps(host, spec) for spec in policy.no_proxy)
+    return Verdict("allowed", None if direct else policy.upstream)
+
+
+def client_allowed(policy: Policy, address: str) -> bool:
+    if policy.clients is None:
+        return True
+    try:
+        return ipaddress.ip_address(address.split("%", 1)[0]) in ipaddress.ip_network(
+            policy.clients, strict=False
+        )
+    except ValueError:
+        return False
+
+
+# --- events -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Event:
+    host: str
+    port: int
+    outcome: Outcome
+
+    def line(self) -> str:
+        return EVENT_PREFIX + json.dumps(asdict(self))
+
+
+def parse_event(line: str) -> Event | None:
+    """The event in a line of the proxy's log, if it has one."""
+    _, found, payload = line.partition(EVENT_PREFIX)
+    if not found:
+        return None
+    try:
+        data = json.loads(payload)
+        event = Event(str(data["host"]), int(data["port"]), data["outcome"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return event if event.outcome in OUTCOMES and event.host else None

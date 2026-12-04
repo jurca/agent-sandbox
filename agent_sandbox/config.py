@@ -13,11 +13,10 @@ from .util import SandboxError, config_dir
 
 PROJECT_DIR = ".agent-sandbox"
 CONFIG_FILE = "config.toml"
-PROXY_CONF_FILE = "tinyproxy.conf"
 ALLOW_BASE_FILE = "allow.base"
 ALLOW_EXTRA_FILE = "allow.extra"
 DENY_FILE = "deny"
-STANDARD_FILES = (CONFIG_FILE, PROXY_CONF_FILE, ALLOW_BASE_FILE, ALLOW_EXTRA_FILE, DENY_FILE)
+STANDARD_FILES = (CONFIG_FILE, ALLOW_BASE_FILE, ALLOW_EXTRA_FILE, DENY_FILE)
 DOCKERFILE = "Dockerfile"
 DEVCONTAINER_DIR = ".devcontainer"
 DEFAULT_DEVCONTAINER_CONFIG = f"{DEVCONTAINER_DIR}/devcontainer.json"
@@ -36,7 +35,8 @@ DEFAULT_PROTECTED = (".claude", ".agents", ".vscode", ".idea", ".devcontainer")
 DEFAULT_ISOLATED = (".venv", "node_modules")
 DEFAULT_SECRETS = (".env", ".env.*", "*.env")
 DEFAULT_SECRETS_EXCEPT = (".env.example", ".env.sample", ".env.template")
-DEFAULT_PROXY_BASE_IMAGE = "alpine:3"
+# Needs python3 with mitmproxy 12.x importable (see proxy.proxy_dockerfile).
+DEFAULT_PROXY_BASE_IMAGE = "docker.io/mitmproxy/mitmproxy:12"
 
 # A table of a parsed TOML file: values are only trusted after their type is checked.
 type TomlTable = dict[str, object]
@@ -78,6 +78,8 @@ class ProjectConfig:
     secrets_except: list[str] = field(default_factory=lambda: list(DEFAULT_SECRETS_EXCEPT))
     secrets_history_depth: int | None = None
     proxy_base_image: str | None = None
+    # Ports the proxy opens CONNECT tunnels to (plain HTTP may use any port).
+    proxy_connect_ports: tuple[int, ...] = (443,)
     setup_create: list[str] = field(default_factory=list)
     setup_start: list[str] = field(default_factory=list)
 
@@ -403,10 +405,22 @@ def parse_project_config(data: TomlTable, where: str = CONFIG_FILE) -> ProjectCo
             )
 
     proxy = _table(data, "proxy", where)
-    _only(proxy, {"base_image"}, f"{where} [proxy]")
+    _only(proxy, {"base_image", "connect_ports"}, f"{where} [proxy]")
     base = proxy.get("base_image")
     if base is not None and (not isinstance(base, str) or not base.strip()):
         raise SandboxError(f"{where}: [proxy] base_image must be a non-empty string.")
+    connect_ports = proxy.get("connect_ports", [443])
+    if (
+        not isinstance(connect_ports, list)
+        or not connect_ports
+        or not all(
+            isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536
+            for port in connect_ports
+        )
+    ):
+        raise SandboxError(
+            f"{where}: [proxy] connect_ports must be a non-empty list of port numbers."
+        )
 
     setup = _table(data, "setup", where)
     _only(setup, {"create", "start"}, f"{where} [setup]")
@@ -430,6 +444,7 @@ def parse_project_config(data: TomlTable, where: str = CONFIG_FILE) -> ProjectCo
         secrets_except=secrets_except,
         secrets_history_depth=secrets_history_depth,
         proxy_base_image=base,
+        proxy_connect_ports=tuple(dict.fromkeys(connect_ports)),
         setup_create=setup_create,
         setup_start=setup_start,
     )

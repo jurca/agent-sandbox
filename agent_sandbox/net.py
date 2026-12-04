@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import approval, proxy, proxyctl
 from .config import ALLOW_EXTRA_FILE, PROJECT_DIR
-from .proxy import LogEvent
+from .egress import Event, host_allowed, parse_event
 from .sandbox import Context, project_lock
 from .util import SandboxError, confirm, eprint, format_duration, is_tty
 
@@ -110,14 +110,14 @@ class LogTail:
             for line in self.process.stdout:
                 self.lines.put(line)
 
-    def poll(self) -> list[LogEvent]:
+    def poll(self) -> list[Event]:
         events = []
         while True:
             try:
                 line = self.lines.get_nowait()
             except queue.Empty:
                 return events
-            if event := proxy.parse_log_line(line):
+            if event := parse_event(line):
                 events.append(event)
 
     def close(self) -> None:
@@ -130,50 +130,41 @@ class LogTail:
 
 @dataclass
 class Observed:
+    """What the proxy decided during a session, as its log reports it."""
+
     allowed: list[str]
     allow_all: bool
-    no_proxy: tuple[str, ...] = ()
-    denied: list[str] = field(default_factory=list)
-    requested: Counter[str] = field(default_factory=Counter)
-    refused: Counter[str] = field(default_factory=Counter)
+    refused: Counter[str] = field(default_factory=Counter)  # outside the tier's allowlists
+    outside: Counter[str] = field(default_factory=Counter)  # allow-all: let through, unlisted
+    reported: set[tuple[str, str]] = field(default_factory=set)
 
-    def is_denied(self, host: str) -> bool:
-        """Whether the denylist closes the host (it is never offered for the allowlist)."""
-        return proxy.host_allowed(self.denied, host)
-
-    def add(self, event: LogEvent) -> str | None:
+    def add(self, event: Event) -> str | None:
         """Record an event; return a live message the first time something noteworthy is seen."""
-        if event.kind == "refused":
-            first = event.host not in self.refused
-            self.refused[event.host] += 1
-            # A denied host was already reported at its request, which tinyproxy logs first.
-            return f"blocked: {event.host}" if first and not self.is_denied(event.host) else None
-        first = event.host not in self.requested
-        self.requested[event.host] += 1
-        if first and self.is_denied(event.host):
-            # Reported here: a denied part of an allowlisted domain (or any host in allow-all)
-            # passes the filter and fails at its null route, so no refusal is logged for it.
-            return f"blocked (denylist): {event.host}"
-        if first and self.allow_all and not proxy.host_allowed(self.allowed, event.host):
-            if proxy.is_internal(event.host, self.no_proxy):
-                return f"blocked (internal): {event.host}"
-            return f"outside allowlists: {event.host}"
-        return None
+        host = event.host
+        match event.outcome:
+            case "allowed":
+                if not self.allow_all or host_allowed(self.allowed, host):
+                    return None
+                self.outside[host] += 1
+                message = f"outside allowlists: {host}"
+            case "refused":
+                self.refused[host] += 1
+                message = f"blocked: {host}"
+            case "denied":
+                message = f"blocked (denylist): {host}"
+            case "internal":
+                message = f"blocked (internal): {host}"
+            case "port":
+                message = f"blocked (port {event.port}): {host}"
+        key = (event.outcome, host)
+        if key in self.reported:
+            return None
+        self.reported.add(key)
+        return message
 
     def candidates(self) -> list[tuple[str, int]]:
-        """Hosts worth adding to the allowlist, most used first."""
-        if self.allow_all:
-            counts = Counter(
-                {
-                    host: n
-                    for host, n in self.requested.items()
-                    if not proxy.host_allowed(self.allowed, host)
-                    and not proxy.is_internal(host, self.no_proxy)
-                }
-            )
-        else:
-            counts = Counter(self.refused)
-        return [(host, n) for host, n in counts.most_common() if not self.is_denied(host)]
+        """Hosts worth adding to the allowlist, most used first; never denied or internal ones."""
+        return (self.outside + self.refused).most_common()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -268,7 +259,7 @@ def run_net(
         session.hosts = proxy.merge_entries(session.hosts, hosts)
         subnet = ctx.engine.network_subnet(project.network)
         entries = proxyctl.write_net_tier(
-            ctx.engine, project, subnet, session.hosts, allow_all=session.allow_all
+            ctx.engine, project, ctx.config, subnet, session.hosts, allow_all=session.allow_all
         )
         _save_session(ctx, session)
         deadline = (active or now) + duration
@@ -299,7 +290,9 @@ def setup_network(ctx: Context) -> Generator[Observed]:
         _require_running_proxy(ctx)
         if proxyctl.active_deadline(project) is None:
             subnet = engine.network_subnet(project.network)
-            entries = proxyctl.write_net_tier(engine, project, subnet, [], allow_all=False)
+            entries = proxyctl.write_net_tier(
+                engine, project, ctx.config, subnet, [], allow_all=False
+            )
             _save_session(ctx, NetSession())
             lease = float(int(time.time()) + SETUP_LEASE)  # stored in whole seconds
             proxyctl.write_deadline(engine, project, lease)
@@ -314,12 +307,7 @@ def setup_network(ctx: Context) -> Generator[Observed]:
             entries = proxy.merge_entries(base, extra, session.hosts)
             allow_all = session.allow_all
     log = LogTail(proxyctl.follow_log(engine, project, time.time()))
-    observed = Observed(
-        entries,
-        allow_all,
-        no_proxy=proxy.read_proxy_env(os.environ).no_proxy,
-        denied=proxyctl.read_denylist(project),
-    )
+    observed = Observed(entries, allow_all)
     stop = threading.Event()
 
     def report() -> None:
@@ -378,12 +366,7 @@ def _watch(
     project = ctx.project
     _install_signal_handlers()
     log = LogTail(proxyctl.follow_log(ctx.engine, project, since))
-    observed = Observed(
-        entries,
-        session.allow_all,
-        no_proxy=proxy.read_proxy_env(os.environ).no_proxy,
-        denied=proxyctl.read_denylist(project),
-    )
+    observed = Observed(entries, session.allow_all)
     tty = sys.stderr.isatty()
     mode = "ALL hosts" if session.allow_all else f"{len(entries)} allowed hosts"
     eprint(f"Network access is on ({mode}). Press Ctrl-C to end it early.")

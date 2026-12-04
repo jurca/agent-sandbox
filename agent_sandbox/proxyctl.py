@@ -13,7 +13,8 @@ import time
 from pathlib import Path
 
 from . import proxy
-from .config import ALLOW_BASE_FILE, ALLOW_EXTRA_FILE, DENY_FILE, PROJECT_DIR, PROXY_CONF_FILE
+from .config import ALLOW_BASE_FILE, ALLOW_EXTRA_FILE, DENY_FILE, PROJECT_DIR, ProjectConfig
+from .egress import PROXY_DIR, PROXY_UID
 from .engine import Engine
 from .project import Project
 from .util import SandboxError, atomic_write, eprint, runtime_dir
@@ -31,9 +32,7 @@ def prepare_runtime(project: Project) -> Path:
 
 
 def push(engine: Engine, project: Project, files: dict[str, str]) -> None:
-    engine.copy_in(
-        project.proxy_container, proxy.PROXY_DIR, files, uid=proxy.PROXY_UID, gid=proxy.PROXY_UID
-    )
+    engine.copy_in(project.proxy_container, PROXY_DIR, files, uid=PROXY_UID, gid=PROXY_UID)
 
 
 def read_allowlist(project: Project, name: str) -> list[str]:
@@ -57,52 +56,58 @@ def read_allowlists(project: Project) -> tuple[list[str], list[str]]:
 
 
 def read_denylist(project: Project) -> list[str]:
-    # Renamed in 0.4.0. Ignoring the old file would silently open the hosts it lists.
-    if (project.root / PROJECT_DIR / "block").exists():
+    check_retired_files(project)
+    return read_allowlist(project, DENY_FILE)
+
+
+def check_retired_files(project: Project) -> None:
+    """Files that 0.4.0 renamed or retired. Ignoring them would silently change what the
+    proxy lets through, so they are refused until the user acts."""
+    directory = project.root / PROJECT_DIR
+    if (directory / "block").exists():
         raise SandboxError(
             f"{PROJECT_DIR}/block was renamed to {PROJECT_DIR}/{DENY_FILE}. Rename the file "
             f"(merge it into {DENY_FILE} if both exist) and approve the change."
         )
-    return read_allowlist(project, DENY_FILE)
-
-
-def static_config(project: Project) -> str:
-    path = project.root / PROJECT_DIR / PROXY_CONF_FILE
-    try:
-        text = path.read_text()
-    except FileNotFoundError:
-        return ""
-    proxy.validate_static_config(text, f"{PROJECT_DIR}/{PROXY_CONF_FILE}")
-    return text
+    if (directory / "tinyproxy.conf").exists():
+        raise SandboxError(
+            f"{PROJECT_DIR}/tinyproxy.conf is no longer read: the proxy is mitmproxy now. "
+            "Delete the file and approve the change; CONNECT ports other than 443 go into "
+            "`[proxy] connect_ports` in config.toml."
+        )
 
 
 def render_tier(
-    project: Project, tier: str, *, entries: list[str], subnet: str | None, allow_all: bool
+    project: Project,
+    config: ProjectConfig,
+    tier: str,
+    *,
+    entries: list[str],
+    subnet: str | None,
+    allow_all: bool,
 ) -> dict[str, str]:
-    """The files of one tier; the filter comes first so it is complete before the config."""
     env = proxy.read_proxy_env(os.environ)
     for warning in env.warnings:
         eprint(f"warning: {warning}")
-    files: dict[str, str] = {}
-    filter_path = None
-    if not allow_all:
-        filter_path = f"{proxy.PROXY_DIR}/{tier}.filter"
-        files[f"{tier}.filter"] = proxy.render_filter(entries, f"{tier} tier")
-    upstream = proxy.upstream_lines(
-        env, allow_all=allow_all, allowlist=entries, denylist=read_denylist(project)
+    policy = proxy.tier_policy(
+        env,
+        entries=entries,
+        allow_all=allow_all,
+        denylist=read_denylist(project),
+        connect_ports=config.proxy_connect_ports,
+        subnet=subnet,
     )
-    files[f"{tier}.conf"] = proxy.render_config(
-        static_config(project), subnet=subnet, filter_path=filter_path, upstream=upstream
-    )
-    return files
+    return {f"{tier}.json": policy.to_json()}
 
 
-def write_base_tier(engine: Engine, project: Project, subnet: str | None) -> list[str]:
+def write_base_tier(
+    engine: Engine, project: Project, config: ProjectConfig, subnet: str | None
+) -> list[str]:
     """Push the always-on tier (and a copy as the net tier while no `net` session runs)."""
     base, _ = read_allowlists(project)
-    files = render_tier(project, "base", entries=base, subnet=subnet, allow_all=False)
+    files = render_tier(project, config, "base", entries=base, subnet=subnet, allow_all=False)
     if active_deadline(project) is None:
-        files |= render_tier(project, "net", entries=base, subnet=subnet, allow_all=False)
+        files |= render_tier(project, config, "net", entries=base, subnet=subnet, allow_all=False)
     push(engine, project, files)
     return base
 
@@ -110,6 +115,7 @@ def write_base_tier(engine: Engine, project: Project, subnet: str | None) -> lis
 def write_net_tier(
     engine: Engine,
     project: Project,
+    config: ProjectConfig,
     subnet: str | None,
     extra_hosts: list[str],
     *,
@@ -118,7 +124,7 @@ def write_net_tier(
     base, extra = read_allowlists(project)
     proxy.check_denylist(read_denylist(project), {"--allow": extra_hosts})
     entries = proxy.merge_entries(base, extra, extra_hosts)
-    files = render_tier(project, "net", entries=entries, subnet=subnet, allow_all=allow_all)
+    files = render_tier(project, config, "net", entries=entries, subnet=subnet, allow_all=allow_all)
     push(engine, project, files)
     return entries
 
@@ -153,10 +159,8 @@ def clear_deadline(engine: Engine, project: Project) -> None:
 
 
 def proxy_status(engine: Engine, project: Project) -> tuple[str, str] | None:
-    """(tier, last reload nonce) as reported by the supervisor, or None if it is not serving."""
-    result = engine.run(
-        "exec", project.proxy_container, "cat", f"{proxy.PROXY_DIR}/state", check=False
-    )
+    """(tier, last reload nonce) as reported by the proxy, or None if it is not serving."""
+    result = engine.run("exec", project.proxy_container, "cat", f"{PROXY_DIR}/state", check=False)
     if result.returncode != 0:
         return None
     tier, _, nonce = result.stdout.strip().partition(" ")
@@ -178,7 +182,7 @@ def wait_for_state(engine: Engine, project: Project, wanted: str, timeout: float
 
 
 def request_reload(engine: Engine, project: Project, timeout: float = 8.0) -> bool:
-    """Push a new nonce (after the configurations) and wait until the supervisor applied it."""
+    """Push a new nonce (after the policies) and wait until the proxy applied it."""
     nonce = str(time.time_ns())
     push(engine, project, {"reload": nonce + "\n"})
     end = time.monotonic() + timeout
@@ -190,15 +194,10 @@ def request_reload(engine: Engine, project: Project, timeout: float = 8.0) -> bo
     return False
 
 
-def tinyproxy_running(engine: Engine, project: Project) -> bool:
-    result = engine.run("exec", project.proxy_container, "pidof", proxy.PROXY_BINARY, check=False)
-    return result.returncode == 0
-
-
 def wait_until_serving(engine: Engine, project: Project, timeout: float = 15.0) -> None:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if proxy_status(engine, project) and tinyproxy_running(engine, project):
+        if proxy_status(engine, project):
             return
         time.sleep(0.3)
     logs = engine.run("logs", "--tail", "20", project.proxy_container, check=False)
@@ -208,7 +207,7 @@ def wait_until_serving(engine: Engine, project: Project, timeout: float = 15.0) 
 
 
 def follow_log(engine: Engine, project: Project, since: float) -> subprocess.Popen[str]:
-    """The proxy's container log (tinyproxy writes to stderr) from `since` on."""
+    """The proxy's container log (its decisions, see `egress.Event`) from `since` on."""
     cmd = [*engine.base_cmd(), "logs", "--follow", "--since", f"{since:.3f}"]
     cmd.append(project.proxy_container)
     return subprocess.Popen(

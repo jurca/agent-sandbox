@@ -9,9 +9,10 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import egress
 from .engine import Engine, EngineError, labels_of
 from .project import LABEL_BASE_ID, LABEL_KIND
-from .proxy import SUPERVISOR_SH, proxy_dockerfile
+from .proxy import proxy_dockerfile
 from .util import SandboxError, eprint, slugify
 
 LABEL_USER = "agent-sandbox.user"
@@ -298,18 +299,29 @@ def ensure_extension_image(
     return replace(image, ref=tag, image_id=image_id, derived=True)
 
 
+def _egress_sources() -> dict[str, bytes]:
+    """The `egress` package as the proxy image gets it (sources only)."""
+    root = Path(egress.__file__).parent
+    return {path.name: path.read_bytes() for path in sorted(root.glob("*.py"))}
+
+
 def proxy_image_tag(base_ref: str) -> str:
-    digest = hashlib.sha256((proxy_dockerfile(base_ref) + SUPERVISOR_SH).encode()).hexdigest()
-    return f"localhost/agent-sandbox/tinyproxy:{digest[:12]}"
+    digest = hashlib.sha256(proxy_dockerfile(base_ref).encode())
+    for name, content in _egress_sources().items():
+        digest.update(f"\0{name}\0".encode() + content)
+    return f"localhost/agent-sandbox/proxy:{digest.hexdigest()[:12]}"
 
 
 def ensure_proxy_image(engine: Engine, base_ref: str, *, rebuild: bool = False) -> str:
     tag = proxy_image_tag(base_ref)
     if not rebuild and engine.image_id(tag):
         return tag
-    eprint(f"Building {tag} (tinyproxy on {base_ref}) ...")
+    eprint(f"Building {tag} (mitmproxy on {base_ref}) ...")
     with tempfile.TemporaryDirectory() as context:
-        (Path(context) / "supervisor.sh").write_text(SUPERVISOR_SH)
+        package = Path(context) / "egress"
+        package.mkdir()
+        for name, content in _egress_sources().items():
+            (package / name).write_bytes(content)
         (Path(context) / "Dockerfile").write_text(proxy_dockerfile(base_ref))
         args = ["build", "--tag", tag, "--label", f"{LABEL_KIND}=proxy", *proxy_build_args()]
         if rebuild:

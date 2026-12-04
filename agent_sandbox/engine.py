@@ -37,6 +37,7 @@ class InspectedConfig(TypedDict, total=False):
     User: str
     Labels: dict[str, str]
     Env: list[str]
+    Volumes: list[str]  # an image's VOLUME paths
 
 
 class InspectedHostConfig(TypedDict, total=False):
@@ -108,6 +109,8 @@ def _config(value: object) -> InspectedConfig:
         config["Labels"] = _labels(raw["Labels"])
     if isinstance(env := raw.get("Env"), list):
         config["Env"] = [item for item in env if isinstance(item, str)]
+    if isinstance(volumes := raw.get("Volumes"), dict):
+        config["Volumes"] = [str(path) for path in volumes]
     return config
 
 

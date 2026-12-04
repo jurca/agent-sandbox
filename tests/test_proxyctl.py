@@ -6,12 +6,15 @@ from pathlib import Path
 import pytest
 
 from agent_sandbox import manage, proxyctl
+from agent_sandbox.config import ProjectConfig
+from agent_sandbox.egress import Policy, Upstream
 from agent_sandbox.project import Project, project_for
-from agent_sandbox.proxy import CONFIG_END
 from agent_sandbox.util import SandboxError
 
 from .fakes import FakeEngine, done
 from .test_sandbox import IMAGE
+
+CONFIG = ProjectConfig()
 
 
 @pytest.fixture
@@ -24,61 +27,70 @@ def pushed(engine: FakeEngine, project: Project, name: str) -> str:
     return engine.files[(project.proxy_container, f"/var/lib/asb/{name}")]
 
 
-def test_base_tier_is_pushed_filter_first(
+def policy(engine: FakeEngine, project: Project, tier: str) -> Policy:
+    return Policy.from_json(pushed(engine, project, f"{tier}.json"))
+
+
+def test_base_tier_is_pushed_with_a_copy_as_net_tier(
     project: Project, monkeypatch: pytest.MonkeyPatch, isolated_dirs: Path
 ) -> None:
     monkeypatch.setenv("HTTPS_PROXY", "http://user:secret@corp:3128")
     monkeypatch.setenv("NO_PROXY", ".corp.example")
     engine = FakeEngine()
-    entries = proxyctl.write_base_tier(engine, project, "172.18.0.0/16")
+    entries = proxyctl.write_base_tier(engine, project, CONFIG, "172.18.0.0/16")
     assert "api.anthropic.com" in entries and "pypi.org" not in entries
-    assert engine.copies == [
-        (project.proxy_container, ["base.filter", "base.conf", "net.filter", "net.conf"])
-    ]
-    conf = pushed(engine, project, "base.conf")
-    assert conf.startswith("# Static tinyproxy settings")
-    assert conf.rstrip("\n").endswith(CONFIG_END)
-    assert 'Filter "/var/lib/asb/base.filter"' in conf
-    assert "Upstream http user:secret@corp:3128" in conf and 'Upstream none ".corp.example"' in conf
-    assert pushed(engine, project, "net.conf").replace("net.filter", "base.filter") == conf
+    assert engine.copies == [(project.proxy_container, ["base.json", "net.json"])]
+    base = policy(engine, project, "base")
+    assert base.allowlist == tuple(entries) and not base.allow_all
+    assert base.upstream == Upstream("http", "corp", 3128, "user", "secret")
+    assert base.no_proxy == (".corp.example",)
+    assert base.clients == "172.18.0.0/16" and base.connect_ports == (443,)
+    assert policy(engine, project, "net") == base
     assert not any("user:secret" in p.read_text() for p in isolated_dirs.rglob("*") if p.is_file())
+
+
+def test_connect_ports_come_from_the_project_config(project: Project) -> None:
+    engine = FakeEngine()
+    config = ProjectConfig(proxy_connect_ports=(443, 8443))
+    proxyctl.write_base_tier(engine, project, config, None)
+    assert policy(engine, project, "base").connect_ports == (443, 8443)
+
+
+def test_no_proxy_star_means_no_upstream(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://corp:3128")
+    monkeypatch.setenv("NO_PROXY", "*")
+    engine = FakeEngine()
+    proxyctl.write_base_tier(engine, project, CONFIG, None)
+    assert policy(engine, project, "base").upstream is None
 
 
 def test_base_tier_does_not_clobber_running_session(project: Project) -> None:
     engine = FakeEngine()
-    proxyctl.write_net_tier(engine, project, None, ["pypi.org"], allow_all=False)
+    proxyctl.write_net_tier(engine, project, CONFIG, None, ["pypi.org"], allow_all=False)
     proxyctl.write_deadline(engine, project, time.time() + 60)
-    proxyctl.write_base_tier(engine, project, None)
-    assert engine.copies[-1][1] == ["base.filter", "base.conf"]
-    assert "pypi" in pushed(engine, project, "net.filter")
+    proxyctl.write_base_tier(engine, project, CONFIG, None)
+    assert engine.copies[-1][1] == ["base.json"]
+    assert "pypi.org" in policy(engine, project, "net").allowlist
 
 
-def test_net_tier_allow_all_has_no_filter(project: Project) -> None:
+def test_net_tier_allow_all(project: Project) -> None:
     engine = FakeEngine()
-    entries = proxyctl.write_net_tier(engine, project, None, ["10.1.2.3"], allow_all=True)
-    assert engine.copies == [(project.proxy_container, ["net.conf"])]
-    conf = pushed(engine, project, "net.conf")
-    assert "Filter" not in conf
-    assert 'Upstream http 0.0.0.0:0 "10.0.0.0/8"' in conf
-    assert conf.splitlines()[-2] == 'Upstream none "10.1.2.3"'
-    assert "10.1.2.3" in entries
+    entries = proxyctl.write_net_tier(engine, project, CONFIG, None, ["10.1.2.3"], allow_all=True)
+    assert engine.copies == [(project.proxy_container, ["net.json"])]
+    net = policy(engine, project, "net")
+    assert net.allow_all and "10.1.2.3" in net.allowlist and "10.1.2.3" in entries
 
 
-def test_denylist_is_null_routed_in_every_tier(project: Project) -> None:
+def test_denylist_is_in_every_tier(project: Project) -> None:
     cfg = project.root / ".agent-sandbox"
     (cfg / "allow.extra").write_text(".example.com\n")
     (cfg / "deny").write_text("ads.example.com  # tracking\n")
     engine = FakeEngine()
-    proxyctl.write_base_tier(engine, project, None)
-    proxyctl.write_net_tier(engine, project, None, [], allow_all=False)
-    for name in ("base.conf", "net.conf"):
-        assert pushed(engine, project, name).splitlines()[-2] == (
-            'Upstream http 0.0.0.0:0 "ads.example.com"'
-        )
-    proxyctl.write_net_tier(engine, project, None, [], allow_all=True)
-    assert pushed(engine, project, "net.conf").splitlines()[-2] == (
-        'Upstream http 0.0.0.0:0 "ads.example.com"'
-    )
+    proxyctl.write_base_tier(engine, project, CONFIG, None)
+    assert policy(engine, project, "base").denylist == ("ads.example.com",)
+    for allow_all in (False, True):
+        proxyctl.write_net_tier(engine, project, CONFIG, None, [], allow_all=allow_all)
+        assert policy(engine, project, "net").denylist == ("ads.example.com",)
 
 
 def test_allowlists_may_not_name_denied_hosts(project: Project) -> None:
@@ -86,25 +98,26 @@ def test_allowlists_may_not_name_denied_hosts(project: Project) -> None:
     (cfg / "deny").write_text(".tracker.io\n")
     engine = FakeEngine()
     with pytest.raises(SandboxError, match=r"--allow: x\.tracker\.io \(denied by \.tracker\.io\)"):
-        proxyctl.write_net_tier(engine, project, None, ["x.tracker.io"], allow_all=True)
+        proxyctl.write_net_tier(engine, project, CONFIG, None, ["x.tracker.io"], allow_all=True)
     (cfg / "allow.extra").write_text("tracker.io\n")
     with pytest.raises(SandboxError, match=r"\.agent-sandbox/allow\.extra: tracker\.io"):
-        proxyctl.write_base_tier(engine, project, None)
+        proxyctl.write_base_tier(engine, project, CONFIG, None)
     assert engine.copies == []
 
 
-def test_the_old_block_file_is_refused(project: Project) -> None:
-    (project.root / ".agent-sandbox" / "block").write_text("ads.example.com\n")
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("block", r"\.agent-sandbox/block was renamed to .*/deny"),
+        ("tinyproxy.conf", r"tinyproxy\.conf is no longer read.*connect_ports"),
+    ],
+)
+def test_retired_files_are_refused(project: Project, name: str, message: str) -> None:
+    (project.root / ".agent-sandbox" / name).write_text("ads.example.com\n")
     engine = FakeEngine()
-    with pytest.raises(SandboxError, match=r"\.agent-sandbox/block was renamed to .*/deny"):
-        proxyctl.write_base_tier(engine, project, None)
+    with pytest.raises(SandboxError, match=message):
+        proxyctl.write_base_tier(engine, project, CONFIG, None)
     assert engine.copies == []
-
-
-def test_static_config_is_validated(project: Project) -> None:
-    (project.root / ".agent-sandbox" / "tinyproxy.conf").write_text("Port 1\n")
-    with pytest.raises(SandboxError, match="generates itself"):
-        proxyctl.write_base_tier(FakeEngine(), project, None)
 
 
 def test_deadline_is_pushed_and_mirrored(project: Project) -> None:

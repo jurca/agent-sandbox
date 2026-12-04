@@ -16,6 +16,7 @@ dev = [
     "deptry>=0.25.1",
     "import-linter>=2.17",
     "jscpd>=5.4.3",
+    "mitmproxy>=12.3,<13",
     "pre-commit>=4.7.0",
     "pytest>=8",
     "ruff",
@@ -103,6 +104,11 @@ it to this contract's ignore_imports."""
 # the specification, and tests, which import development dependencies such as
 # pytest.
 extend_exclude = ["tools", ".semgrep", "tests"]
+
+[tool.deptry.per_rule_ignores]
+# agent_sandbox/egress/addon.py runs only in the proxy container, whose base image provides
+# mitmproxy; the CLI never imports it. The dev dependency is for its tests and type checks.
+DEP004 = ["mitmproxy"]
 
 [tool.vulture]
 # The hook passes no filenames, so the paths to analyze live here.

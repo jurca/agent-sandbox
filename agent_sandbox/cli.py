@@ -37,8 +37,8 @@ A sandbox is a container holding one git working tree. The workspace is bind-mou
 read-write at its host path; `.git`, `{PROJECT_DIR}/` and editor/agent configuration (.claude,
 .vscode, ...) are read-only inside, so commits, hooks and configuration stay under your control
 on the host. Virtualenvs and node_modules are separate volumes the host never runs. The
-container sits on an internal network with no route out; its only way out is a tinyproxy
-container that allows a short list of hosts.
+container sits on an internal network with no route out; its only way out is a proxy
+container (mitmproxy) that allows a short list of hosts.
 
 USAGE
   agent-sandbox                     Create the sandbox if needed, start it, run the setup
@@ -87,8 +87,6 @@ sandbox, and the host asks you to approve it (showing a diff) whenever it differ
 approved last, including after a clone or pull.
 
   {CONFIG_FILE}      image, harness, environment, workspace paths, extra mounts, state, setup
-  tinyproxy.conf   static tinyproxy settings (Timeout, ConnectPort, ...); agent-sandbox
-                   generates the rest and rejects those directives here
   allow.base       hosts reachable whenever the sandbox runs (model APIs, login)
   allow.extra      hosts reachable only during `agent-sandbox net` and the setup
   deny             hosts always refused, even with --allow-all; allowlists may not name them
@@ -134,7 +132,11 @@ Everything else in {PROJECT_DIR}/ is approved as well (a Dockerfile may copy it)
   [state] paths    directories under the container home kept in a volume
                    (per workspace by default; default: .claude .copilot .local/share/opencode
                    .config/opencode .cache/pre-commit)
-  [proxy] base_image   image tinyproxy is installed on (default: alpine:3)
+  [proxy] base_image
+                   the proxy's base image: python3 with mitmproxy 12.x importable
+                   (default: docker.io/mitmproxy/mitmproxy:12)
+  [proxy] connect_ports
+                   ports the proxy opens HTTPS (CONNECT) tunnels to (default: [443])
   [setup] create   shell commands run once per container before the first harness start,
                    with allow.extra reachable (e.g. "uv sync", "pre-commit install-hooks")
   [setup] start    shell commands run once per container start (base allowlist only)
@@ -215,8 +217,9 @@ HELP_NETWORK = """\
 NETWORK
 
 The workspace container is attached only to an internal network, so it cannot reach anything
-directly. HTTP_PROXY/HTTPS_PROXY point at a tinyproxy container ("proxy") that is also on the
-default network. The proxy runs whenever the sandbox runs and enforces two tiers:
+directly. HTTP_PROXY/HTTPS_PROXY point at a mitmproxy container ("proxy") that is also on the
+default network. It decrypts nothing: it decides by host name and port. The proxy runs
+whenever the sandbox runs and enforces two tiers:
 
   base   allow.base only (model APIs and login)
   net    allow.base + allow.extra + --allow hosts, for a limited time
@@ -236,13 +239,14 @@ While a session runs, hosts that were blocked (or, with --allow-all, accessed ou
 allowlists) are listed live. Afterwards you can add them to allow.extra, except hosts in the
 deny file: those stay refused in every tier and with --allow-all.
 
---allow-all keeps the internal network closed as far as tinyproxy can tell: hosts in your
+--allow-all keeps the internal network closed as far as the proxy can tell: hosts in your
 NO_PROXY and private/loopback/link-local IP literals are blocked unless an allowlist names
 them. Internal *names* are only recognised through NO_PROXY.
 
-Host proxy: if HTTP_PROXY/HTTPS_PROXY/NO_PROXY are set where you run agent-sandbox, tinyproxy
+Host proxy: if HTTP_PROXY/HTTPS_PROXY/NO_PROXY are set where you run agent-sandbox, the proxy
 forwards through that proxy and sends NO_PROXY hosts directly (lowercase variables win; an
-https:// proxy URL is not supported; ports and IPv6 in NO_PROXY are ignored with a warning).
+http:// or https:// proxy URL, not socks; ports and IPv6 in NO_PROXY are ignored with a
+warning).
 """
 
 HELP_SECURITY = """\

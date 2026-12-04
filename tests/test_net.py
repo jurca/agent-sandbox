@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 
 from agent_sandbox import approval, manage, net, proxyctl
+from agent_sandbox.egress import Event, Policy
 from agent_sandbox.net import LogTail, Observed, render_bar, set_title
 from agent_sandbox.project import project_for
-from agent_sandbox.proxy import LogEvent
 from agent_sandbox.sandbox import Context
 from agent_sandbox.util import SandboxError
 
@@ -50,22 +50,23 @@ def test_process_name_rewrites_and_restores_the_command_line() -> None:
 
 def test_log_tail_parses_process_output() -> None:
     script = (
-        "printf '%s\\n' 'NOTICE x: Proxying refused on filtered domain \"new.com\"'"
-        " 'NOTICE x: Reloading config file' 'CONNECT x: Request (file descriptor 6):"
-        " CONNECT a.org:443 HTTP/1.1' >&2"
+        "printf '%s\\n' "
+        '\'agent-sandbox-event {"host": "new.com", "port": 443, "outcome": "refused"}\''
+        " '[12:00:00.000] some mitmproxy warning'"
+        ' \'agent-sandbox-event {"host": "a.org", "port": 80, "outcome": "allowed"}\' >&2'
     )
     tail = LogTail(
         subprocess.Popen(
             ["sh", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
         )
     )
-    events: list[LogEvent] = []
+    events: list[Event] = []
     end = time.monotonic() + 5
     while len(events) < 2 and time.monotonic() < end:
         events += tail.poll()
         time.sleep(0.05)
     tail.close()
-    assert events == [LogEvent("refused", "new.com"), LogEvent("request", "a.org")]
+    assert events == [Event("new.com", 443, "refused"), Event("a.org", 80, "allowed")]
     assert tail.poll() == []
 
 
@@ -77,39 +78,32 @@ def test_log_tail_close_stops_a_follower() -> None:
 
 def test_observed_filtered_mode() -> None:
     seen = Observed(["api.anthropic.com"], allow_all=False)
-    assert seen.add(LogEvent("request", "pypi.org")) is None
-    assert seen.add(LogEvent("refused", "pypi.org")) == "blocked: pypi.org"
-    assert seen.add(LogEvent("refused", "pypi.org")) is None
-    seen.add(LogEvent("refused", "a.org"))
-    seen.add(LogEvent("request", "api.anthropic.com"))
+    assert seen.add(Event("api.anthropic.com", 443, "allowed")) is None
+    assert seen.add(Event("pypi.org", 443, "refused")) == "blocked: pypi.org"
+    assert seen.add(Event("pypi.org", 443, "refused")) is None
+    seen.add(Event("a.org", 443, "refused"))
+    assert seen.add(Event("example.com", 22, "port")) == "blocked (port 22): example.com"
     assert seen.candidates() == [("pypi.org", 2), ("a.org", 1)]
 
 
 def test_observed_allow_all_mode() -> None:
-    seen = Observed([".github.com"], allow_all=True, no_proxy=(".corp.example",))
-    assert seen.add(LogEvent("request", "api.github.com")) is None
-    assert seen.add(LogEvent("request", "pypi.org")) == "outside allowlists: pypi.org"
-    assert seen.add(LogEvent("request", "pypi.org")) is None
-    assert (
-        seen.add(LogEvent("request", "git.corp.example")) == "blocked (internal): git.corp.example"
-    )
-    assert seen.add(LogEvent("request", "10.0.0.1")) == "blocked (internal): 10.0.0.1"
+    seen = Observed([".github.com"], allow_all=True)
+    assert seen.add(Event("api.github.com", 443, "allowed")) is None
+    assert seen.add(Event("pypi.org", 443, "allowed")) == "outside allowlists: pypi.org"
+    assert seen.add(Event("pypi.org", 443, "allowed")) is None
+    internal = Event("git.corp.example", 443, "internal")
+    assert seen.add(internal) == "blocked (internal): git.corp.example"
+    assert seen.add(internal) is None
     assert seen.candidates() == [("pypi.org", 2)]
 
 
 def test_observed_denylist_is_reported_but_never_a_candidate() -> None:
-    seen = Observed([".example.com"], allow_all=False, denied=["ads.example.com", ".t.io"])
-    assert seen.add(LogEvent("request", "x.t.io")) == "blocked (denylist): x.t.io"
-    assert seen.add(LogEvent("refused", "x.t.io")) is None  # tinyproxy logs both
-    ads = LogEvent("request", "ads.example.com")
-    assert seen.add(ads) == "blocked (denylist): ads.example.com"
-    assert seen.add(ads) is None
-    assert seen.add(LogEvent("refused", "pypi.org")) == "blocked: pypi.org"
-    assert seen.candidates() == [("pypi.org", 1)]
-    seen = Observed([], allow_all=True, denied=[".t.io"])
-    assert seen.add(LogEvent("request", "t.io")) == "blocked (denylist): t.io"
-    seen.add(LogEvent("request", "pypi.org"))
-    assert seen.candidates() == [("pypi.org", 1)]
+    for allow_all in (False, True):
+        seen = Observed([".example.com"], allow_all=allow_all)
+        ads = Event("ads.example.com", 443, "denied")
+        assert seen.add(ads) == "blocked (denylist): ads.example.com"
+        assert seen.add(ads) is None
+        assert seen.candidates() == []
 
 
 @pytest.fixture
@@ -191,17 +185,17 @@ def test_extend_with_live_owner_only_moves_deadline(
     assert proxyctl.read_deadline(ctx.project) == int(start + 60)
     engine, proxy_name = ctx.engine, ctx.project.proxy_container
     assert isinstance(engine, FakeEngine)
-    assert r"^pypi\.org$" in engine.files[(proxy_name, "/var/lib/asb/net.filter")]
-    assert "Allow 172.30.0.0/16" in engine.files[(proxy_name, "/var/lib/asb/net.conf")]
-    # configurations first, then the deadline that activates them
-    assert [names for _, names in engine.copies[-2:]] == [["net.filter", "net.conf"], ["deadline"]]
+    policy = Policy.from_json(engine.files[(proxy_name, "/var/lib/asb/net.json")])
+    assert "pypi.org" in policy.allowlist and policy.clients == "172.30.0.0/16"
+    # the policy first, then the deadline that activates it
+    assert [names for _, names in engine.copies[-2:]] == [["net.json"], ["deadline"]]
 
 
 class _QuietLog:
     def __init__(self, process: object) -> None:
         pass
 
-    def poll(self) -> list[LogEvent]:
+    def poll(self) -> list[Event]:
         return []
 
     def close(self) -> None:

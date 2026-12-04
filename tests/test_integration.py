@@ -8,9 +8,10 @@ Everything lives in $ASB_TEST_DIR/asb-it-* (default /var/tmp: the CLI refuses wo
 /tmp, and one under the home directory would sit below the sandbox user's home in the container)
 with isolated AGENT_SANDBOX_*_DIR; finalizers run `rm --state`.
 
-Images are never pulled: ASB_TEST_IMAGE (default: a local devcontainer image whose uid 1000 user
-exists) must be present, and the derived-image tests use the locally built tinyproxy image as
-their Alpine base. The devcontainer test only runs when
+Workspace images are never pulled: ASB_TEST_IMAGE (default: a local devcontainer image whose
+uid 1000 user exists) must be present, and the derived-image tests need a local Alpine image
+(ASB_TEST_ALPINE, default alpine:3). Building the proxy image pulls its base (the default
+mitmproxy image) if it is missing. The devcontainer test only runs when
 ASB_TEST_DEVCONTAINER_CLI names the devcontainers CLI (e.g. "npx @devcontainers/cli") and
 ASB_TEST_DEVCONTAINER_IMAGE (default debian:bookworm-slim) is present; it uses a local Feature,
 so it needs no registry.
@@ -40,9 +41,9 @@ from pathlib import Path
 
 import pytest
 
-from agent_sandbox.config import DEFAULT_PROXY_BASE_IMAGE, UserConfig
+from agent_sandbox.config import UserConfig
 from agent_sandbox.engine import detect_engine
-from agent_sandbox.images import derived_tag, ensure_user_image, proxy_image_tag
+from agent_sandbox.images import derived_tag, ensure_user_image
 from agent_sandbox.project import make_id
 
 from .conftest import git, make_repo
@@ -51,6 +52,14 @@ pytestmark = pytest.mark.integration
 
 LAUNCHER = str(Path(__file__).resolve().parent.parent / "agent-sandbox")
 IMAGE = os.environ.get("ASB_TEST_IMAGE", "python:3.14")
+ALPINE = os.environ.get("ASB_TEST_ALPINE", "alpine:3")
+# The command lines of the proxy container's processes, one per line.
+PROXY_PROCESSES = """
+import os
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        print(f.read().replace(b"\\0", b" ").decode(errors="replace"))
+"""
 TEST_DIR = Path(os.environ.get("ASB_TEST_DIR") or "/var/tmp").expanduser()
 DEFAULT_HARNESS_LINE = 'harness = ["claude", "copilot", "opencode", "bash", "sh"]'
 ENGINE = os.environ.get("ASB_TEST_ENGINE", "docker")
@@ -415,8 +424,8 @@ def test_proxy_is_unprivileged_without_host_mounts(env: Env, workspace: Path) ->
     assert mounts == "[]" and cap_add in ("[]", "null")
     inside = engine("exec", name, "sh", "-c", "id -u; ls -ld /var/lib/asb").stdout.split("\n")
     assert inside[0] == "65534" and inside[1].startswith("drwx------")
-    tinyproxy = engine("exec", name, "pidof", "asb-tinyproxy").stdout.split()
-    assert tinyproxy
+    processes = engine("exec", name, "python3", "-c", PROXY_PROCESSES).stdout.split("\n")
+    assert sum("mitmproxy.tools.main" in line for line in processes) == 2  # gate and helper
     host_uids = {Path(f"/proc/{pid}").stat().st_uid}
     host_uids |= {
         int(line.split()[1])
@@ -692,7 +701,7 @@ def test_allow_all_keeps_internal_closed_and_offers_promotion(env: Env, workspac
         assert statuses["example.com:443"] == "200"
         assert statuses["api.anthropic.com:443"] == "200"
         for internal in ("10.1.2.3:443", "127.0.0.1:443", "localhost:443", "169.254.169.254:443"):
-            assert statuses[internal] == "502", (internal, statuses)
+            assert statuses[internal] == "403", (internal, statuses)
         wait_for(lambda: "blocked (internal): 10.1.2.3" in run.output, 10, "live log line")
         ok(env, workspace, "net", "--stop")
     finally:
@@ -814,9 +823,9 @@ def test_sockets_in_workspace_block_creation(env: Env, scratch: Path) -> None:
 
 
 def test_derived_image_on_alpine(env: Env, scratch: Path) -> None:
-    alpine = proxy_image_tag(DEFAULT_PROXY_BASE_IMAGE)  # built by the sandbox fixture
+    alpine = ALPINE
     if not has_image(alpine):
-        pytest.skip("local tinyproxy image missing")
+        pytest.skip(f"{ALPINE} is not present locally (set ASB_TEST_ALPINE)")
     tag = derived_tag(os.environ.get("USER", "user"), alpine)
     existed = has_image(tag)
     configure(scratch, env, image=alpine)
@@ -1031,9 +1040,9 @@ def test_dockerfile_layer_is_built_from_the_config_dir(env: Env, scratch: Path) 
 
 @pytest.mark.parametrize("remote", ["vscode", "newuser"])
 def test_devcontainer_user_gets_the_host_uid(env: Env, remote: str) -> None:
-    alpine = proxy_image_tag(DEFAULT_PROXY_BASE_IMAGE)
+    alpine = ALPINE
     if not has_image(alpine):
-        pytest.skip("local tinyproxy image missing")
+        pytest.skip(f"{ALPINE} is not present locally (set ASB_TEST_ALPINE)")
     base = "localhost/asb-it-remote-user:1"
     build = subprocess.run(
         [ENGINE, "build", "--tag", base, "-"],

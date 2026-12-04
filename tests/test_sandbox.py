@@ -731,16 +731,20 @@ def test_proxy_is_unprivileged_and_configured_before_start(configured: Path) -> 
     ctx = make_ctx(configured, engine)
     p = ctx.project
     engine.on(("exec", p.proxy_container, "cat"), lambda args: "base 1\n")
+    engine.add("image", "proxy:1", {})
+    engine.objects[("image", "proxy:1")]["Config"] = {"Volumes": {"/home/mitmproxy/.mitmproxy": {}}}
     assert sandbox.ensure_proxy_container(ctx, "proxy:1")
     sandbox.start_proxy(ctx)
     create = next(c for c in engine.calls if c[:3] == ("create", "--name", p.proxy_container))
     joined = " ".join(create)
     assert "--user 65534:65534" in joined and "--cap-drop ALL" in joined
     assert "--cap-add" not in joined and "--mount" not in joined and "--volume" not in joined
+    # The image's VOLUME gets a tmpfs, not an anonymous volume on the host.
+    assert "--tmpfs /home/mitmproxy/.mitmproxy:rw,nosuid,nodev,mode=1777" in joined
     assert "--security-opt no-new-privileges" in joined and "max-size=10m" in joined
     start = engine.calls.index(("start", p.proxy_container))
     connect = ("network", "connect", "--alias", "proxy", p.network, p.proxy_container)
-    push = ("cp", p.proxy_container, "base.filter", "base.conf", "net.filter", "net.conf")
+    push = ("cp", p.proxy_container, "base.json", "net.json")
     assert engine.calls.index(connect) < engine.calls.index(push) < start
 
 

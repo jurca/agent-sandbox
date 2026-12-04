@@ -1,0 +1,35 @@
+"""The code of the proxy container, copied into its image as the top-level package `egress`.
+
+It may not import anything from the rest of agent_sandbox. The CLI uses the policy and the
+file layout through this facade; `addon` (which needs mitmproxy) only runs in the container.
+"""
+
+from .policy import (
+    Event,
+    Policy,
+    Upstream,
+    decide,
+    host_allowed,
+    is_internal,
+    narrower,
+    normalize_host,
+    overlaps,
+    parse_event,
+)
+from .tiers import PROXY_DIR, PROXY_PORT, PROXY_UID
+
+__all__ = [
+    "PROXY_DIR",
+    "PROXY_PORT",
+    "PROXY_UID",
+    "Event",
+    "Policy",
+    "Upstream",
+    "decide",
+    "host_allowed",
+    "is_internal",
+    "narrower",
+    "normalize_host",
+    "overlaps",
+    "parse_event",
+]

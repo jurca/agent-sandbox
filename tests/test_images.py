@@ -88,7 +88,7 @@ def test_project_tag_keeps_the_whole_id() -> None:
 def test_proxy_image_tag_depends_on_base() -> None:
     a, b = images.proxy_image_tag("alpine:3"), images.proxy_image_tag("mirror/alpine:3")
     assert a != b and a == images.proxy_image_tag("alpine:3")
-    assert a.startswith("localhost/agent-sandbox/tinyproxy:")
+    assert a.startswith("localhost/agent-sandbox/proxy:")
 
 
 def test_proxy_build_args(monkeypatch: pytest.MonkeyPatch) -> None:

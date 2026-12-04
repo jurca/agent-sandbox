@@ -26,6 +26,7 @@ from .config import (
     load_project_config,
     load_user_config,
 )
+from .egress import PROXY_PORT, PROXY_UID
 from .engine import Engine, detect_engine, labels_of
 from .images import (
     UserImage,
@@ -57,7 +58,7 @@ from .project import (
     Project,
     git_layout,
 )
-from .proxy import PROXY_ALIAS, PROXY_PORT, PROXY_UID
+from .proxy import PROXY_ALIAS
 from .util import SandboxError, eprint, exclusive_lock, require_phrase, runtime_dir, state_dir
 
 SPEC_VERSION = 2
@@ -522,10 +523,18 @@ def ensure_proxy_container(ctx: Context, proxy_image: str) -> bool:
             return False
         eprint("Replacing the proxy container (its image changed) ...")
         engine.run("rm", "-f", project.proxy_container)
+    # A VOLUME of the base image (the official mitmproxy image has one) would get an anonymous
+    # volume on the host, outliving the stateless proxy: cover each with a tmpfs instead.
+    image = engine.inspect("image", proxy_image) or {}
+    tmpfs = [
+        arg
+        for path in image.get("Config", {}).get("Volumes", [])
+        for arg in ("--tmpfs", f"{path}:rw,nosuid,nodev,mode=1777")
+    ]
     engine.run(
         "create", "--name", project.proxy_container, "--init",
         "--user", f"{PROXY_UID}:{PROXY_UID}", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges", *_log_args(engine),
+        "--security-opt", "no-new-privileges", *_log_args(engine), *tmpfs,
         *_label_args(project.labels("proxy")),
         proxy_image,
     )  # fmt: skip
@@ -542,7 +551,7 @@ def start_proxy(ctx: Context) -> None:
     running = engine.container_status(project.proxy_container) == "running"
     if not running:
         proxyctl.clear_deadline(engine, project)  # a (re)started proxy begins on the base tier
-    proxyctl.write_base_tier(engine, project, subnet)
+    proxyctl.write_base_tier(engine, project, ctx.config, subnet)
     if running:
         if not proxyctl.request_reload(engine, project):
             raise SandboxError("The proxy did not pick up its new configuration.")

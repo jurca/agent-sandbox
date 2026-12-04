@@ -27,6 +27,7 @@ User
 Labels
 Privileged
 CapAdd
+Volumes
 Source
 Subnet
 Id
