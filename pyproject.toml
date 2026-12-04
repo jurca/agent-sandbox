@@ -1,6 +1,6 @@
 [project]
 name = "agent-sandbox"
-version = "1.0.0"
+version = "0.0.0"  # The current version is specified by the latest v* git tag
 description = "Create and manage per-workspace sandboxes for AI agent harnesses"
 readme = "README.md"
 license = "GPL-3.0-or-later"
