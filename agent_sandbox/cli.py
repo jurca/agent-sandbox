@@ -90,8 +90,9 @@ approved last, including after a clone or pull.
   {CONFIG_FILE}      image, harness, environment, workspace paths, extra mounts, state, setup
   allow.base       hosts reachable whenever the sandbox runs (model APIs, login)
   allow.extra      hosts reachable only during `agent-sandbox net` and the setup
-  deny             hosts always refused, even with --allow-all; allowlists may not name them
-                   (but may cover them: `.example.com` allowed, `ads.example.com` denied)
+  deny             hosts or paths always refused, even with --allow-all; allowlists may not
+                   name them (but may cover them: `.example.com` allowed, `ads.example.com`
+                   or `example.com/admin` denied)
   Dockerfile       optional: built on top of the workspace image (see `help setup`)
 Everything else in {PROJECT_DIR}/ is approved as well (a Dockerfile may copy it), and with
 [devcontainer] enabled the whole .devcontainer/ directory too.
@@ -148,7 +149,16 @@ Everything else in {PROJECT_DIR}/ is approved as well (a Dockerfile may copy it)
 Allowlist syntax (allow.base, allow.extra, deny, --allow)
   example.com      exactly that host
   .example.com     that host and all subdomains
-  no wildcards, no ports; `#` starts a comment
+  example.com/org  a path rule: that path and what lies below it (/org/x, not /organic)
+  no wildcards, no ports, no queries; `#` starts a comment
+
+Path rules: a host that the allowlists name only with paths is open only on those paths
+(checked case-sensitively; a wider entry for the host opens all of it). A path in deny is
+refused even where an allowlist opens the host (checked regardless of case). The proxy checks
+every request, also inside HTTPS; on a host with path rules it refuses paths that servers read
+differently (`//`, `.` or `..` segments, encoded slashes, backslashes, `;`). Percent-escapes
+are decoded before matching. Methods are not distinguished. Hosts in [tls] passthrough cannot
+have path rules.
 
 User-level configuration: ~/.config/agent-sandbox/config.toml (never in the repository)
   engine = "auto" | "docker" | "podman"      docker_context = "..."
@@ -227,12 +237,12 @@ NETWORK
 
 The workspace container is attached only to an internal network, so it cannot reach anything
 directly. HTTP_PROXY/HTTPS_PROXY point at a mitmproxy container ("proxy") that is also on the
-default network. It decides by host name and port, and decrypts HTTPS with a CA it creates at
-every start: the sandbox trusts it through /etc/agent-sandbox/ca-bundle.pem, which
-SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE and similar variables point at. A client
-with a trust store of its own (Java, certificate pinning, client certificates) fails; list its
-hosts in [tls] passthrough to keep their TLS end to end. The proxy runs whenever the sandbox
-runs and enforces two tiers:
+default network. It decides by host name, port and path rules (see `agent-sandbox help
+config`), and decrypts HTTPS with a CA it creates at every start: the sandbox trusts it through
+/etc/agent-sandbox/ca-bundle.pem, which SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE
+and similar variables point at. A client with a trust store of its own (Java, certificate
+pinning, client certificates) fails; list its hosts in [tls] passthrough to keep their TLS end
+to end. The proxy runs whenever the sandbox runs and enforces two tiers:
 
   base   allow.base only (model APIs and login)
   net    allow.base + allow.extra + --allow hosts, for a limited time

@@ -101,6 +101,18 @@ def test_observed_allow_all_mode() -> None:
     assert seen.candidates() == [("pypi.org", 2)]
 
 
+def test_observed_path_refusals_are_shown_but_never_candidates() -> None:
+    seen = Observed(["github.com/myorg"], allow_all=True)
+    assert seen.add(Event("github.com", 443, "allowed")) is None  # listed, for some paths
+    path = Event("github.com", 443, "refused", "/other/repo")
+    assert seen.add(path) == "blocked (path rules): github.com/other/repo"
+    assert seen.add(path) is None
+    assert seen.add(Event("github.com", 443, "refused", "/third")) is not None
+    denied = Event("github.com", 443, "denied", "/myorg/secret")
+    assert seen.add(denied) == "blocked (denylist): github.com/myorg/secret"
+    assert seen.candidates() == []
+
+
 def test_observed_denylist_is_reported_but_never_a_candidate() -> None:
     for allow_all in (False, True):
         seen = Observed([".example.com"], allow_all=allow_all)

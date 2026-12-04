@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import approval, proxyctl, secretfiles, setup, templates, trust
+from . import approval, proxy, proxyctl, secretfiles, setup, templates, trust
 from .config import (
     ALLOW_BASE_FILE,
     ALLOW_EXTRA_FILE,
@@ -20,7 +20,7 @@ from .config import (
     load_project_config,
     load_user_config,
 )
-from .egress import PROXY_UID, narrower, overlaps
+from .egress import PROXY_UID
 from .engine import Engine, Inspected, probe_engines
 from .images import host_uid_for, parse_uid_map
 from .mounts import has_workspace_acl, scan_for_root_files
@@ -307,9 +307,7 @@ def unlisted_hosts(ctx: Context, hosts: tuple[str, ...]) -> list[str]:
     except SandboxError:
         return []
     return [
-        host
-        for host in hosts
-        if not any(overlaps(host, e) and narrower(host, e) == host for e in [*base, *extra])
+        host for host in hosts if not any(proxy.covers(entry, host) for entry in [*base, *extra])
     ]
 
 

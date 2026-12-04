@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import approval, proxy, proxyctl
 from .config import ALLOW_EXTRA_FILE, PROJECT_DIR
-from .egress import Event, host_allowed, parse_event
+from .egress import Event, host_listed, parse_event
 from .sandbox import Context, project_lock
 from .util import SandboxError, confirm, eprint, format_duration, is_tty
 
@@ -139,19 +139,24 @@ class Observed:
     reported: set[tuple[str, str]] = field(default_factory=set)
 
     def add(self, event: Event) -> str | None:
-        """Record an event; return a live message the first time something noteworthy is seen."""
+        """Record an event; return a live message the first time something noteworthy is seen.
+        Paths refused by path rules are shown, but not offered for allow.extra: the host is
+        listed already, and a rule for one request's path is rarely the one wanted."""
         host = event.host
+        path = event.detail if event.outcome in ("refused", "denied") else ""
         match event.outcome:
             case "allowed":
-                if not self.allow_all or host_allowed(self.allowed, host):
+                if not self.allow_all or host_listed(self.allowed, host):
                     return None
                 self.outside[host] += 1
                 message = f"outside allowlists: {host}"
+            case "refused" if path:
+                message = f"blocked (path rules): {host}{path}"
             case "refused":
                 self.refused[host] += 1
                 message = f"blocked: {host}"
             case "denied":
-                message = f"blocked (denylist): {host}"
+                message = f"blocked (denylist): {host}{path}"
             case "internal":
                 message = f"blocked (internal): {host}"
             case "port":
@@ -166,7 +171,7 @@ class Observed:
                     f"TLS refused by the client: {host} (it does not use the sandbox's CA "
                     "bundle; see [tls] passthrough)"
                 )
-        key = (event.outcome, host)
+        key = (event.outcome, host + path)
         if key in self.reported:
             return None
         self.reported.add(key)
@@ -246,7 +251,7 @@ def run_net(
 ) -> int:
     if duration is None:
         raise SandboxError("A duration is required: agent-sandbox net <seconds|Nm|Nh>.")
-    hosts = [proxy.parse_allow_entry(h, "--allow") for h in allow]
+    hosts = [proxy.parse_allow_entry(h, "--allow", paths=True) for h in allow]
     project = ctx.project
     with project_lock(project):
         approval.ensure_approved(project)

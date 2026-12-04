@@ -30,6 +30,7 @@ from .policy import (
     Upstream,
     client_allowed,
     decide,
+    decide_path,
     host_allowed,
     normalize_host,
     passed_through,
@@ -132,14 +133,16 @@ class Gate:
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         stream_request(flow)
-        if flow.request.scheme == "http":  # in a tunnel, it was decided at the CONNECT
+        if flow.request.scheme == "http":  # a tunnel's host was decided at the CONNECT
             flow.request.headers.pop("Proxy-Authorization", None)
             upstream = self._route(flow, connect=False)
             if flow.response is not None:
                 return
             if upstream is not None and (auth := upstream.authorization()):
                 flow.request.headers["Proxy-Authorization"] = auth
-        self._inject(flow)
+        self._check_path(flow)
+        if flow.response is None:
+            self._inject(flow)
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
         assert flow.response
@@ -155,6 +158,31 @@ class Gate:
             if scrubbed != values:
                 headers.set_all(name, scrubbed)
         flow.response.stream = Scrubber(pairs)
+
+    def _check_path(self, flow: http.HTTPFlow) -> None:
+        """Every request (in a tunnel, or plain HTTP) against the path rules of its host."""
+        policy, request = self.tiers.policy, flow.request
+        if policy is None:
+            self._refuse(flow, 403, "the proxy has no policy yet")
+            return
+        refusal = decide_path(policy, request.host, request.path)
+        if refusal is None:
+            return
+        host = normalize_host(request.host)
+        print(Event(host, request.port, refusal.outcome, refusal.path).line(), flush=True)
+        if refusal.ambiguous:
+            reason = (
+                f"the path {refusal.path!r} is ambiguous (empty or dot segments, encoded "
+                f"slashes, backslashes or `;`), which {host} with its path rules does not take"
+            )
+        elif refusal.outcome == "denied":
+            reason = f"{host}{refusal.path} is in .agent-sandbox/deny"
+        else:
+            reason = (
+                f"{host} is only open on some paths, not on {refusal.path} (see the allowlists "
+                "in .agent-sandbox/); the user can change that on the host"
+            )
+        self._refuse(flow, 403, reason)
 
     def _inject(self, flow: http.HTTPFlow) -> None:
         """Swap placeholders for real values, in the credential's headers of HTTPS requests to

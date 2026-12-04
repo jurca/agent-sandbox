@@ -47,6 +47,33 @@ def test_parse_allow_text_reports_line() -> None:
         parse_allow_text("a.com\n\n*.b.com\n", "allow.extra")
 
 
+@pytest.mark.parametrize(
+    ("raw", "entry"),
+    [("GitHub.com/MyOrg", "github.com/MyOrg"), ("github.com/myorg/", "github.com/myorg"),
+     (".example.com/api/v1", ".example.com/api/v1"), ("10.1.2.3/x", "10.1.2.3/x"),
+     ("a.io/caf%C3%A9", "a.io/café")],
+)  # fmt: skip
+def test_path_rules(raw: str, entry: str) -> None:
+    assert parse_allow_entry(raw, paths=True) == entry
+    assert parse_allow_text(f"{raw} # comment\n") == [entry]
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [("a.io/", "leave out the path"), ("a.io/x?y=1", "without a query"),
+     ("a.io/x/*", "wildcards"), ("a.io//x", "read differently"), ("a.io/x/../y", "differently"),
+     ("a.io/x%2Fy", "differently"), ("*.a.io/x", "wildcards"), ("a.io:443/x", "valid host")],
+)  # fmt: skip
+def test_path_rules_rejected(raw: str, message: str) -> None:
+    with pytest.raises(SandboxError, match=message):
+        parse_allow_entry(raw, paths=True)
+
+
+def test_paths_only_where_they_are_supported() -> None:
+    with pytest.raises(SandboxError, match="only hosts here"):
+        parse_allow_entry("a.io/x", "[tls] passthrough")
+
+
 def test_merge_entries_keeps_order_and_dedupes() -> None:
     assert proxy.merge_entries(["a", "b"], ["b", "c"], ["a"]) == ["a", "b", "c"]
 
@@ -144,6 +171,14 @@ def test_read_proxy_env_http_only_and_same_pair() -> None:
         (["ads.example.com"], ".example.com", None),  # covers the denied host, which stays closed
         (["example.com"], ".example.com", None),
         ([".ads.example.com"], "example.com", None),
+        (["github.com"], "github.com/myorg", "github.com"),
+        ([".github.com"], "github.com/myorg", ".github.com"),
+        (["github.com/myorg"], "github.com/myorg", "github.com/myorg"),
+        (["github.com/myorg"], "github.com/MyOrg/repo", "github.com/myorg"),
+        (["github.com/myorg"], "github.com", None),  # the denied path stays closed
+        (["github.com/myorg"], "github.com/myorganic", None),
+        (["github.com/myorg/x"], "github.com/myorg", None),
+        (["gitlab.com/myorg"], "github.com/myorg", None),
     ],
 )
 def test_denied_by(denylist: list[str], entry: str, deny: str | None) -> None:
@@ -161,6 +196,15 @@ def test_check_denylist() -> None:
     assert "allow.extra: x.tracker.io (denied by .tracker.io)" in message
     assert "allow.extra: .tracker.io (denied by .tracker.io)" in message
     assert "a.org" not in message
+
+
+def test_path_rules_cannot_apply_to_pass_through_hosts() -> None:
+    proxy.check_path_rules([".bank.example"], ["bank.example", "other.example/x"])
+    with pytest.raises(SandboxError, match=r"path rule www.bank.example/x .* \.bank\.example"):
+        proxy.check_path_rules([".bank.example"], ["www.bank.example/x"])
+    with pytest.raises(SandboxError, match="passthrough"):
+        tier_policy(ProxyEnv(), entries=[], allow_all=False, denylist=["mtls.example/admin"],
+                    settings=proxy.ProxySettings(passthrough=("mtls.example",)))  # fmt: skip
 
 
 # --- tier policies and image ------------------------------------------------------------

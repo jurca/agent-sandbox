@@ -658,8 +658,8 @@ def echo_server(env: Env) -> Iterator[tuple[str, Path]]:
     with a self-signed certificate (trusted through [tls] ca_files)."""
     if shutil.which("openssl") is None or not has_image(ECHO_IMAGE):
         pytest.skip(f"needs openssl and {ECHO_IMAGE}")
-    directory = env.base / "echo"
-    directory.mkdir()
+    directory = Path(tempfile.mkdtemp(prefix="echo-", dir=env.base))
+    directory.chmod(0o755)  # mounted into the server's container
     (directory / "serve.py").write_text(ECHO_SERVER)
     name = f"asb-it-echo-{os.getpid()}"
     engine("run", "-d", "--name", name, "--user", "0", "-v", f"{directory}:/srv",
@@ -731,6 +731,34 @@ def test_credentials_are_injected_for_their_hosts_only(
     finally:
         env.user_config.unlink(missing_ok=True)
         env.vars.pop("ASB_IT_TOKEN", None)
+
+
+def test_path_rules(env: Env, scratch: Path, echo_server: tuple[str, Path]) -> None:
+    address, directory = echo_server
+    env.user_config.write_text(f'[tls]\nca_files = ["{directory / "cert.pem"}"]\n')
+    try:
+        config_dir = scratch / ".agent-sandbox"
+        with (config_dir / "allow.base").open("a") as handle:
+            handle.write(f"{address}/org\n")
+        with (config_dir / "deny").open("a") as handle:
+            handle.write(f"{address}/org/secret\n")
+        run = PtyRun(env, scratch, ("exec", "--", "true"), answer((r"Approve this", "y"))).start()
+        assert run.wait().code == 0, run.output
+
+        def get(path: str) -> str:
+            command = f'curl -sS --path-as-is -w " %{{http_code}}" "https://{address}{path}"'
+            return sh(env, scratch, command)
+
+        assert get("/org/repo?x=1").endswith(" 200")
+        assert get("/org").endswith(" 200")
+        other = get("/organic")
+        assert other.endswith(" 403") and "only open on some paths" in other, other
+        denied = get("/org/SECRET/x")
+        assert denied.endswith(" 403") and "is in .agent-sandbox/deny" in denied, denied
+        sneaky = get("/org/x/../secret")
+        assert sneaky.endswith(" 403") and "ambiguous" in sneaky, sneaky
+    finally:
+        env.user_config.unlink(missing_ok=True)
 
 
 def test_net_session_opens_and_expires(env: Env, workspace: Path) -> None:

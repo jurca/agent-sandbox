@@ -12,7 +12,16 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from urllib.parse import unquote, urlsplit
 
-from .egress import PROXY_UID, Credential, Policy, Upstream, narrower, overlaps
+from .egress import (
+    PROXY_UID,
+    Credential,
+    Policy,
+    Upstream,
+    canonical_path,
+    narrower,
+    overlaps,
+    split_entry,
+)
 from .util import SandboxError
 
 PROXY_ALIAS = "proxy"
@@ -25,11 +34,19 @@ _HOSTNAME = re.compile(rf"{_LABEL}(?:\.{_LABEL})*")
 # --- allowlists -------------------------------------------------------------------------
 
 
-def parse_allow_entry(raw: str, where: str = "allowlist") -> str:
-    """`host` matches exactly; `.host` matches the host and its subdomains."""
+def parse_allow_entry(raw: str, where: str = "allowlist", *, paths: bool = False) -> str:
+    """`host` matches exactly; `.host` matches the host and its subdomains. With `paths`,
+    `host/path` (a path rule) covers that path and what lies below it."""
+    if paths and "/" in raw:
+        return _path_rule(raw, where)
     entry = raw.strip().lower()
     if not entry:
         raise SandboxError(f"{where}: empty host.")
+    if "/" in entry:
+        raise SandboxError(
+            f"{where}: {raw!r}: only hosts here; paths are for allow.base, allow.extra, deny "
+            "and `net --allow`."
+        )
     if "*" in entry:
         raise SandboxError(
             f"{where}: {raw!r}: wildcards are not supported; use a leading dot "
@@ -45,6 +62,24 @@ def parse_allow_entry(raw: str, where: str = "allowlist") -> str:
     return entry
 
 
+def _path_rule(raw: str, where: str) -> str:
+    host, path = split_entry(raw.strip())
+    assert path is not None
+    if any(c in path for c in "?#*"):
+        raise SandboxError(
+            f"{where}: {raw!r}: a path rule is a path prefix, without a query or wildcards."
+        )
+    decoded = canonical_path(path)
+    if decoded is None:
+        raise SandboxError(
+            f"{where}: {raw!r}: the path has empty or dot segments, encoded slashes, "
+            "backslashes or `;`, which servers read differently."
+        )
+    if decoded.rstrip("/") == "":
+        raise SandboxError(f"{where}: {raw!r}: for the whole host, leave out the path.")
+    return parse_allow_entry(host, where) + decoded.rstrip("/")
+
+
 def parse_allow_text(text: str, where: str = "allowlist") -> list[str]:
     entries: list[str] = []
     for number, line in enumerate(text.splitlines(), start=1):
@@ -52,7 +87,7 @@ def parse_allow_text(text: str, where: str = "allowlist") -> list[str]:
         if not content:
             continue
         for token in content.split():
-            entry = parse_allow_entry(token, f"{where}:{number}")
+            entry = parse_allow_entry(token, f"{where}:{number}", paths=True)
             if entry not in entries:
                 entries.append(entry)
     return entries
@@ -67,12 +102,44 @@ def merge_entries(*groups: Iterable[str]) -> list[str]:
     return merged
 
 
+def covers(wide: str, entry: str, *, fold_case: bool = False) -> bool:
+    """Whether the list entry `wide` covers all that `entry` does (both may have paths)."""
+    wide_host, wide_path = split_entry(wide)
+    host, path = split_entry(entry)
+    if not (overlaps(host, wide_host) and narrower(host, wide_host) == host):
+        return False
+    if wide_path is None:
+        return True
+    if path is None:
+        return False
+    if fold_case:
+        path, wide_path = path.casefold(), wide_path.casefold()
+    return path == wide_path or path.startswith(wide_path + "/")
+
+
 def denied_by(denylist: Iterable[str], entry: str) -> str | None:
-    """The denylist entry that covers all of `entry` (the same spec or a wider one), if any."""
+    """The denylist entry that covers all of `entry` (the same spec or a wider one), if any.
+    Paths compare without regard to case, as the proxy matches denylist paths."""
     for deny in denylist:
-        if overlaps(entry, deny) and narrower(entry, deny) == entry:
+        if covers(deny, entry, fold_case=True):
             return deny
     return None
+
+
+def check_path_rules(passthrough: Sequence[str], entries: Iterable[str]) -> None:
+    """Path rules need the proxy to see the requests, which it does not for pass-through
+    hosts (it would decrypt them anyway, breaking the clients they are listed for)."""
+    for entry in entries:
+        host, path = split_entry(entry)
+        if path is None:
+            continue
+        for other in passthrough:
+            if overlaps(host, other):
+                raise SandboxError(
+                    f"The path rule {entry} needs the proxy to see the requests to {host}, "
+                    f"but [tls] passthrough has {other}, whose HTTPS it does not decrypt. "
+                    "Drop the path (allow or deny the whole host), or the passthrough entry."
+                )
 
 
 def check_denylist(denylist: Sequence[str], allowlists: Mapping[str, Sequence[str]]) -> None:
@@ -86,7 +153,7 @@ def check_denylist(denylist: Sequence[str], allowlists: Mapping[str, Sequence[st
     ]
     if bad:
         raise SandboxError(
-            "These allowlist entries name denied hosts:\n"
+            "These allowlist entries name denied hosts or paths:\n"
             + "\n".join(bad)
             + "\nRemove them from the allowlist (or from the denylist)."
         )
@@ -220,6 +287,7 @@ def tier_policy(
 ) -> Policy:
     """A tier's policy. The host proxy itself is never allowlisted: it is not a request
     target, and allowing it would let the sandbox tunnel through it."""
+    check_path_rules(settings.passthrough, [*entries, *denylist])
     return Policy(
         allowlist=tuple(entries),
         allow_all=allow_all,

@@ -10,10 +10,12 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import re
 import socket
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
+from urllib.parse import unquote
 
 # Ranges that allow-all mode keeps closed. Only IP-literal targets are matched against these;
 # names are never resolved.
@@ -45,7 +47,8 @@ EVENT_PREFIX = "agent-sandbox-event "
 
 # --- host specs -------------------------------------------------------------------------
 # A spec is `host` (exactly that host), `.host` (the host and its subdomains), an IPv4
-# address, or (in NO_PROXY) an IPv4 network.
+# address, or (in NO_PROXY) an IPv4 network. Allowlist and denylist entries may add a path:
+# `host/path` (a path rule) covers that path and everything below it, on the hosts of `host`.
 
 
 def normalize_host(host: str) -> str:
@@ -76,15 +79,69 @@ def network(spec: str) -> ipaddress.IPv4Network | None:
         return None
 
 
+def split_entry(entry: str) -> tuple[str, str | None]:
+    """(host spec, path or None) of an allowlist or denylist entry."""
+    host, slash, path = entry.partition("/")
+    return host, (slash + path) if slash else None
+
+
+def _covers(spec: str, host: str) -> bool:
+    if spec.startswith("."):
+        return host == spec[1:] or host.endswith(spec)
+    return host == spec
+
+
 def host_allowed(entries: Iterable[str], host: str) -> bool:
+    """Whether an entry without a path covers `host` (all of it)."""
     host = host.lower().rstrip(".")
-    for entry in entries:
-        if entry.startswith("."):
-            if host == entry[1:] or host.endswith(entry):
-                return True
-        elif host == entry:
-            return True
-    return False
+    return any(split_entry(entry)[1] is None and _covers(entry, host) for entry in entries)
+
+
+def host_listed(entries: Iterable[str], host: str) -> bool:
+    """Whether any entry covers `host`, all of it or some of its paths."""
+    host = host.lower().rstrip(".")
+    return any(_covers(split_entry(entry)[0], host) for entry in entries)
+
+
+def path_rules(entries: Iterable[str], host: str) -> list[str]:
+    """The paths of the entries whose host spec covers `host`."""
+    host = host.lower().rstrip(".")
+    return [
+        path for spec, path in map(split_entry, entries) if path is not None and _covers(spec, host)
+    ]
+
+
+# --- paths ------------------------------------------------------------------------------
+
+# Servers disagree about these, so a path rule could not tell which resource a path names:
+# encoded slashes, backslashes and NULs, escapes that are not two hex digits (`%u2215`).
+_AMBIGUOUS_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})|%(2f|5c|00)", re.IGNORECASE)
+
+
+def canonical_path(target: str) -> str | None:
+    """The path of a request target (without the query), percent-decoded; None when servers
+    could read it differently: empty, `.` or `..` segments, encoded slashes, backslashes,
+    `;` (path parameters), control characters, or a target that is not a path (`*`)."""
+    path = target.split("?", 1)[0].split("#", 1)[0]
+    if not path.startswith("/") or _AMBIGUOUS_ESCAPE.search(path):
+        return None
+    try:
+        decoded = unquote(path, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if any(c in "\\;" or ord(c) < 0x20 or c == "\x7f" for c in decoded):
+        return None
+    segments = decoded.split("/")[1:]
+    if any(s in ("", ".", "..") for s in segments[:-1]) or segments[-1] in (".", ".."):
+        return None
+    return decoded
+
+
+def under(path: str, rule: str, *, fold_case: bool) -> bool:
+    """Whether `path` is `rule` or below it (`/org` covers `/org/x`, not `/organic`)."""
+    if fold_case:
+        path, rule = path.casefold(), rule.casefold()
+    return path == rule or path.startswith(rule.rstrip("/") + "/")
 
 
 def overlaps(a: str, b: str) -> bool:
@@ -238,7 +295,7 @@ def decide(policy: Policy, host: str, port: int, *, connect: bool) -> Verdict:
         return Verdict("port")
     if host_allowed(policy.denylist, host):
         return Verdict("denied")
-    listed = host_allowed(policy.allowlist, host)
+    listed = host_listed(policy.allowlist, host)  # some paths may do: decided per request
     if policy.allow_all:
         if not listed and is_internal(host, policy.no_proxy):
             return Verdict("internal")
@@ -248,9 +305,52 @@ def decide(policy: Policy, host: str, port: int, *, connect: bool) -> Verdict:
     return Verdict("allowed", None if direct else policy.upstream)
 
 
+@dataclass(frozen=True)
+class PathRefusal:
+    outcome: Outcome  # "refused" or "denied"
+    path: str  # as the request had it, without the query
+    ambiguous: bool = False
+
+
+MAX_PATH_SHOWN = 200
+
+
+def decide_path(policy: Policy, host: str, target: str) -> PathRefusal | None:
+    """The path rules' verdict for a request whose host was let through (None: allowed).
+
+    A denylist path refuses what lies below it, matched without regard to case (a server may
+    not care either). A host that the allowlists open only on some paths (outside allow-all,
+    or an internal host in it) is open on those, matched case-sensitively. Each errs on the
+    side of refusing; so does a path that servers could read differently.
+    """
+    host = normalize_host(host)
+    denied = path_rules(policy.denylist, host)
+    allowed = path_rules(policy.allowlist, host)
+    restricted = (
+        bool(allowed)
+        and not host_allowed(policy.allowlist, host)
+        and not (policy.allow_all and not is_internal(host, policy.no_proxy))
+    )
+    if not denied and not restricted:
+        return None
+    shown = target.split("?", 1)[0][:MAX_PATH_SHOWN]
+    path = canonical_path(target)
+    if path is None:
+        return PathRefusal("denied" if denied else "refused", shown, ambiguous=True)
+    if any(under(path, rule, fold_case=True) for rule in denied):
+        return PathRefusal("denied", shown)
+    if restricted and not any(under(path, rule, fold_case=False) for rule in allowed):
+        return PathRefusal("refused", shown)
+    return None
+
+
 def passed_through(policy: Policy, host: str) -> bool:
-    """Whether a tunnel to `host` keeps its TLS (the client talks to the server itself)."""
-    return host_allowed(policy.passthrough, normalize_host(host))
+    """Whether a tunnel to `host` keeps its TLS (the client talks to the server itself).
+    Never for a host with path rules, which need to see the requests."""
+    host = normalize_host(host)
+    return host_allowed(policy.passthrough, host) and not path_rules(
+        (*policy.allowlist, *policy.denylist), host
+    )
 
 
 def client_allowed(policy: Policy, address: str) -> bool:
@@ -272,7 +372,8 @@ class Event:
     host: str
     port: int
     outcome: Outcome
-    detail: str = ""  # for "misdirected": the credential
+    # For "misdirected": the credential; for "refused" and "denied" by a path rule: the path.
+    detail: str = ""
 
     def line(self) -> str:
         return EVENT_PREFIX + json.dumps(asdict(self))

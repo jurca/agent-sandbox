@@ -17,7 +17,15 @@ from agent_sandbox.egress import (
     overlaps,
     parse_event,
 )
-from agent_sandbox.egress.policy import client_allowed, passed_through
+from agent_sandbox.egress.policy import (
+    PathRefusal,
+    canonical_path,
+    client_allowed,
+    decide_path,
+    host_listed,
+    passed_through,
+    under,
+)
 from agent_sandbox.egress.tiers import Tiers, wanted_tier
 
 # --- host specs -------------------------------------------------------------------------
@@ -188,6 +196,96 @@ def test_passed_through() -> None:
     assert passed_through(policy, "167838211")  # 10.1.2.3
     assert not passed_through(policy, "bank.example.com")
     assert not passed_through(Policy(), "bank.example")
+
+
+# --- path rules -------------------------------------------------------------------------
+
+
+def test_entries_with_paths_cover_only_some_of_the_host() -> None:
+    entries = ["github.com/myorg", ".example.com/api"]
+    assert not host_allowed(entries, "github.com")
+    assert host_listed(entries, "github.com") and host_listed(entries, "www.example.com")
+    assert not host_listed(entries, "gitlab.com")
+
+
+@pytest.mark.parametrize(
+    ("target", "path"),
+    [("/", "/"), ("/a/b?q=/../x", "/a/b"), ("/a/b/", "/a/b/"), ("/my%6Frg/x", "/myorg/x"),
+     ("/a%20b", "/a b"), ("/caf%C3%A9", "/café"),
+     ("*", None), ("", None), ("a/b", None), ("//a", None), ("/a//b", None), ("/a/./b", None),
+     ("/a/../b", None), ("/a/..", None), ("/a/%2e%2e/b", None), ("/a%2Fb", None),
+     ("/a%5cb", None), ("/a\\b", None), ("/a;x=1/b", None), ("/a%3Bx/b", None),
+     ("/a%00", None), ("/a%u2215b", None), ("/a%zz", None), ("/a%ff", None), ("/a\tb", None)],
+)  # fmt: skip
+def test_canonical_path(target: str, path: str | None) -> None:
+    assert canonical_path(target) == path
+
+
+def test_under() -> None:
+    assert under("/org", "/org", fold_case=False) and under("/org/x", "/org", fold_case=False)
+    assert not under("/organic", "/org", fold_case=False)
+    assert not under("/ORG/x", "/org", fold_case=False)
+    assert under("/ORG/x", "/org", fold_case=True)
+
+
+def test_hosts_open_only_on_some_paths_are_let_through_to_be_checked_per_request() -> None:
+    policy = Policy(allowlist=("github.com/myorg",))
+    assert route(policy, "github.com") == "direct"
+    assert route(policy, "api.github.com") == "refused"
+
+
+PATHS = Policy(
+    allowlist=("github.com/myorg", "github.com/other/repo", ".wide.example", "10.1.1.1/api"),
+    denylist=("github.com/myorg/secret", ".wide.example/admin"),
+)
+
+
+@pytest.mark.parametrize(
+    ("host", "target", "refusal"),
+    [("github.com", "/myorg", None),
+     ("github.com", "/myorg/repo/pulls?state=open", None),
+     ("github.com", "/other/repo/issues", None),
+     ("github.com", "/other/repo2", PathRefusal("refused", "/other/repo2")),
+     ("github.com", "/MyOrg/repo", PathRefusal("refused", "/MyOrg/repo")),
+     ("github.com", "/", PathRefusal("refused", "/")),
+     ("github.com", "/myorg/secret/x?a=b", PathRefusal("denied", "/myorg/secret/x")),
+     ("github.com", "/myorg/SECRET", PathRefusal("denied", "/myorg/SECRET")),
+     ("github.com", "/myorg/%73ecret", PathRefusal("denied", "/myorg/%73ecret")),
+     ("github.com", "/myorg/x/../../evil", PathRefusal("denied", "/myorg/x/../../evil", True)),
+     ("github.com", "/myorg//secret", PathRefusal("denied", "/myorg//secret", True)),
+     ("a.wide.example", "/anything", None),
+     ("a.wide.example", "/admin/users", PathRefusal("denied", "/admin/users")),
+     ("a.wide.example", "/x/../admin", PathRefusal("denied", "/x/../admin", True)),
+     ("10.1.1.1", "/api/v1", None),
+     ("10.1.1.1", "/apix", PathRefusal("refused", "/apix")),
+     ("elsewhere.com", "//whatever", None)],  # its host was decided at the CONNECT
+)  # fmt: skip
+def test_decide_path(host: str, target: str, refusal: PathRefusal | None) -> None:
+    assert decide_path(PATHS, host, target) == refusal
+
+
+def test_paths_with_a_wider_allowlist_entry_or_allow_all() -> None:
+    wide = Policy(allowlist=("github.com/myorg", "github.com"))
+    assert decide_path(wide, "github.com", "/anything") is None
+    allow_all = Policy(allowlist=("github.com/myorg", "10.1.1.1/api"), allow_all=True,
+                       denylist=("github.com/x",))  # fmt: skip
+    assert decide_path(allow_all, "github.com", "/anything") is None
+    assert decide_path(allow_all, "github.com", "/x/y") == PathRefusal("denied", "/x/y")
+    # An internal host stays closed in allow-all, except for what the allowlists open.
+    assert decide_path(allow_all, "10.1.1.1", "/other") == PathRefusal("refused", "/other")
+    assert route(allow_all, "10.1.1.1") == "direct"
+
+
+def test_shown_paths_are_bounded() -> None:
+    refusal = decide_path(PATHS, "github.com", "/" + "x" * 1000)
+    assert refusal is not None and len(refusal.path) == 200
+
+
+def test_hosts_with_path_rules_are_never_passed_through() -> None:
+    policy = Policy(allowlist=("a.example/x",), denylist=("b.example/y",),
+                    passthrough=(".example",))  # fmt: skip
+    assert passed_through(policy, "c.example")
+    assert not passed_through(policy, "a.example") and not passed_through(policy, "b.example")
 
 
 def test_client_allowed() -> None:

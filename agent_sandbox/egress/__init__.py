@@ -9,13 +9,16 @@ from .policy import (
     Event,
     Policy,
     Upstream,
+    canonical_path,
     decide,
     host_allowed,
+    host_listed,
     is_internal,
     narrower,
     normalize_host,
     overlaps,
     parse_event,
+    split_entry,
 )
 from .tiers import CA_FILE, PROXY_DIR, PROXY_PORT, PROXY_UID
 
@@ -28,11 +31,14 @@ __all__ = [
     "Event",
     "Policy",
     "Upstream",
+    "canonical_path",
     "decide",
     "host_allowed",
+    "host_listed",
     "is_internal",
     "narrower",
     "normalize_host",
     "overlaps",
     "parse_event",
+    "split_entry",
 ]

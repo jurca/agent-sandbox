@@ -230,10 +230,15 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
 - `tinyproxy.conf` (before 0.4.0: static tinyproxy settings) is refused with a hint to delete it;
   its `ConnectPort` lines become `[proxy] connect_ports`.
 - `allow.base`, `allow.extra`: one host per line, `#` comments. `host` matches exactly; `.host`
-  matches the host and all subdomains; no wildcards, no ports.
-- `deny`: same syntax; hosts the proxy always refuses (see §5). No allowlist entry (nor `--allow`
-  host) may lie within a deny entry (same spec or narrower); writing a tier fails with the
-  offending entries. A wider allowlist entry may cover a denied host, which stays closed. An old
+  matches the host and all subdomains; no wildcards, no ports. `host/path` (either host form) is
+  a path rule: that path and what lies below it, on segment boundaries (`/org` covers `/org` and
+  `/org/x`, not `/organic`); a trailing `/` is dropped, percent-escapes are decoded, and paths
+  with a query, `*`, or the ambiguous forms below are refused. Path rules are refused where only
+  hosts make sense (`[tls] passthrough`, credential hosts), with a hint.
+- `deny`: same syntax; hosts and paths the proxy always refuses (see §5). No allowlist entry (nor
+  `--allow` entry) may lie within a deny entry (same spec or narrower; a path within a denied
+  path, or any path of a denied host); writing a tier fails with the offending entries. A wider
+  allowlist entry may cover a denied host or path, which stays closed. An old
   `block` file (the name before 0.4.0) is refused with a hint to rename it, since ignoring it would
   open its hosts.
 - `init --image IMG [--force]` writes all four files (allow.base lists the required hosts of all
@@ -339,7 +344,22 @@ running are not interrupted and keep the access until the user restarts.
   readiness (nor its `ca.pem` for the current CA).
 - Decisions, in this order: a CONNECT to a port outside `[proxy] connect_ports` (default 443) is
   refused; a denylisted host is refused in every tier and mode; without allow-all, a host no
-  allowlist entry covers is refused. Refusals are `403` responses that name the reason. Hosts are
+  allowlist entry covers (with or without a path) is refused. Refusals are `403` responses that
+  name the reason.
+- **Path rules** are decided per request: inside every decrypted tunnel and for plain HTTP, after
+  the host was let through. A request below a denylist path is refused (`denied`), compared
+  without regard to case, since servers may not care either. A host that the tier's allowlist
+  covers only with path rules (no entry without a path covers it; in allow-all only internal
+  hosts, which it opens) is open only below those paths, compared case-sensitively (`refused`).
+  Each comparison errs on the side of refusing. On a host with path rules, a path that servers
+  could read differently is refused outright: empty, `.` or `..` segments, encoded `/`, `\` or
+  NUL, other escapes than two hex digits (`%u2215`), invalid UTF-8, `\`, `;` (path parameters)
+  and control characters, and a target that is not a path (`OPTIONS *`); otherwise the path is
+  percent-decoded before matching, and the query ignored. Requests in a tunnel to a host
+  without path rules are not checked again (established tunnels outlive a tier change, as
+  before). Hosts with path rules are always decrypted, even when `[tls] passthrough` covers
+  them; writing a tier with such a combination fails with a hint, since the pass-through
+  client would break. Methods are not distinguished. Hosts are
   matched by name, never by resolved IP; names resolving into 10.x are accepted when allowlisted
   (explicit user decision). IPv4 literals in the forms `inet_aton` accepts (`127.1`, `2130706433`)
   are normalised to dotted quads first, so they cannot pass for names.
@@ -356,7 +376,8 @@ running are not interrupted and keep the access until the user restarts.
   stdout, i.e. the container log; outcomes are `allowed`, `refused` (not allowlisted), `denied`
   (denylist), `internal` (allow-all), `port`, `untrusted` (after `allowed`: the client refused
   the proxy's certificate) and `misdirected` (a credential's placeholder to the wrong place;
-  `detail` names the credential). mitmproxy's own output is limited to warnings.
+  `detail` names the credential); for `refused` and `denied` by a path rule, `detail` is the path
+  (without the query, at most 200 characters). mitmproxy's own output is limited to warnings.
 - The proxy container runs as `nobody` (65534) with all capabilities dropped and `no-new-privileges`;
   on rootless engines that is a sub-uid owning nothing on the host. Its root filesystem stays
   writable because `cp` refuses read-only ones and does not reach a tmpfs; `/tmp` (the CA key)
@@ -434,10 +455,12 @@ in each workspace say so plainly and ask for narrowly scoped tokens.
   `NO_PROXY`.
 - The proxy's events go to the container log (bounded: json-file 2x10 MB, podman k8s-file 10 MB);
   the CLI follows it with `logs --follow --since` and reports each host once per outcome:
-  `blocked`, `blocked (denylist)`, `blocked (internal)`, `blocked (port N)` and, in allow-all,
+  `blocked`, `blocked (denylist)` (with the path, for a denied path), `blocked (path rules)`
+  (with the path), `blocked (internal)`, `blocked (port N)` and, in allow-all,
   `outside allowlists`.
 - After a session, hosts that were blocked (or accessed outside allowlists in allow-all), except
-  denylisted ones, are listed with counts and the user may append them to `allow.extra` (`y`, `N`
+  denylisted ones and paths refused by path rules (their host is listed already, and one
+  request's path is rarely the rule wanted), are listed with counts and the user may append them to `allow.extra` (`y`, `N`
   or `s`elect each); the approval snapshot is updated.
 
 ## 6. Environment setup
@@ -743,7 +766,8 @@ secrets already committed, unless the history check finds them: the agent can re
 ## 10. Testing
 
 - Unit tests (pytest, no engine): config parsing/validation, durations, allowlist and NO_PROXY parsing,
-  tier policies and the proxy's decisions (routes, allow-all, the denylist), the policy files and
+  tier policies and the proxy's decisions (routes, allow-all, the denylist, path rules and
+  ambiguous paths), the policy files and
   tier switching, the mitmproxy addons (with mitmproxy's test helpers: pass-through, untrusted
   clients, trusted CAs, credential injection and refusals), placeholders in requests and
   scrubbing of streamed bodies, credentials (configuration, placeholders and their store, value
@@ -767,7 +791,8 @@ secrets already committed, unless the history check finds them: the agent can re
   the proxy's CA (curl and Python trust it, a pass-through host keeps its own certificate, a
   restarted proxy's new CA reaches the bundle), credentials (a local HTTPS echo server gets the
   real token while the sandbox sees the placeholder echoed back, git's helper answers with it,
-  another host refuses it and the next start warns), `net` expiry/extend/stop/SIGKILL, allow-all, promotion,
+  another host refuses it and the next start warns), path rules (allowed and denied paths, case,
+  an ambiguous `..` path), `net` expiry/extend/stop/SIGKILL, allow-all, promotion,
   approval, drift/recreate, sockets, rm/ls/prune, clone, linked worktree, shared state volume, derived
   image on Alpine, host-path working directory, protected paths read-only and created empty on the
   host, isolated volumes hiding the host copy, owned by the user and surviving `recreate`, `/tmp`

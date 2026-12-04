@@ -313,3 +313,41 @@ def test_echoed_real_values_are_scrubbed(tmp_path: Path) -> None:
     other.response = tutils.tresp()
     gate.responseheaders(other)
     assert other.response is not None and other.response.stream is True
+
+
+def path_flow(host: str, path: str, scheme: bytes = b"https") -> http.HTTPFlow:
+    port = 443 if scheme == b"https" else 80
+    return tflow.tflow(req=tutils.treq(host=host, port=port, scheme=scheme, path=path.encode()))
+
+
+@pytest.mark.parametrize(
+    ("flow", "event", "reason"),
+    [(lambda: path_flow("github.com", "/other/x?q=1"),
+      Event("github.com", 443, "refused", "/other/x"), "only open on some paths, not on /other/x"),
+     (lambda: path_flow("github.com", "/myorg/Secret/y"),
+      Event("github.com", 443, "denied", "/myorg/Secret/y"), "Secret/y is in .agent-sandbox/deny"),
+     (lambda: path_flow("github.com", "/myorg/../other"),
+      Event("github.com", 443, "denied", "/myorg/../other"), "is ambiguous"),
+     (lambda: path_flow("github.com", "/other", b"http"),
+      Event("github.com", 80, "refused", "/other"), "only open on some paths")],
+)  # fmt: skip
+def test_requests_outside_the_path_rules_are_refused(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    flow: Callable[[], http.HTTPFlow],
+    event: Event,
+    reason: str,
+) -> None:
+    gate = make_gate(tmp_path, Policy(allowlist=("github.com/myorg",),
+                                      denylist=("github.com/myorg/secret",),
+                                      credentials=(GITHUB,)))  # fmt: skip
+    refused = flow()
+    refused.request.headers["Authorization"] = f"Bearer {PH}"
+    gate.requestheaders(refused)
+    assert refused.response is not None and refused.response.status_code == 403
+    assert reason in (refused.response.text or "")
+    assert event.line() in events(capsys)
+    assert refused.request.headers["Authorization"] == f"Bearer {PH}"  # nothing injected
+    allowed = path_flow("github.com", "/myorg/repo")
+    gate.requestheaders(allowed)
+    assert allowed.response is None and events(capsys) == []
