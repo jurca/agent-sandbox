@@ -701,6 +701,11 @@ def test_credentials_are_injected_for_their_hosts_only(
         placeholder = sh(env, scratch, 'printf %s "$GH_TOKEN"')
         assert placeholder.startswith("ghp_") and len(placeholder) == len(REAL_TOKEN)
         assert placeholder != REAL_TOKEN
+        # The agent is told, and Claude Code reads the same notes.
+        notes = sh(env, scratch, 'cat "$AGENT_SANDBOX_BRIEFING"')
+        assert "- `github`: `$GH_TOKEN`, git (https://" in notes, notes
+        assert sh(env, scratch, "cat /etc/claude-code/CLAUDE.md") == notes
+        assert sh(env, scratch, "stat -c %U:%a /etc/claude-code/CLAUDE.md") == "root:644\n"
         # The server gets the real token; what it echoes comes back as the placeholder.
         echoed = sh(
             env, scratch, f'curl -sS -D - -H "Authorization: Bearer $GH_TOKEN" https://{address}/'

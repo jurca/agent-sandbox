@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_sandbox import manage, sandbox, trust, util
+from agent_sandbox import briefing, manage, sandbox, trust, util
 from agent_sandbox.config import (
     DEFAULT_ISOLATED,
     DEFAULT_PROTECTED,
@@ -337,6 +337,7 @@ def test_exec_env(configured: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "http_proxy=http://proxy:8888" in pairs
     assert "GIT_CONFIG_KEY_0=safe.directory" in pairs and "GIT_OPTIONAL_LOCKS=0" in pairs
     assert "AGENT_SANDBOX=1" in pairs
+    assert "AGENT_SANDBOX_BRIEFING=/etc/agent-sandbox/AGENTS.md" in pairs
     assert "SSL_CERT_FILE=/etc/agent-sandbox/ca-bundle.pem" in pairs
     assert "NODE_EXTRA_CA_CERTS=/etc/agent-sandbox/ca-bundle.pem" in pairs
     assert "TERM" in pairs and "TZ" not in pairs
@@ -636,6 +637,9 @@ def test_create_arguments(configured: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert engine.calls.index(("cp", container, "install-harness")) < engine.calls.index(
         ("start", container)
     )
+    claude = (container, "/etc/claude-code/CLAUDE.md")
+    assert engine.files[claude].startswith(briefing.MARKER) and engine.modes[claude] == 0o644
+    assert engine.files[claude] == (trust.host_dir(ctx.project) / "AGENTS.md").read_text()
     chown = next(c for c in engine.calls if c[:3] == ("exec", "--user", "0"))
     assert "chown -h" in " ".join(chown)
     assert chown[-11:] == (
@@ -1108,6 +1112,24 @@ def test_ensure_ready_passes_when_all_mounts_are_in_place(
     engine.on(("exec", ctx.project.workspace_container, "cat"), lambda args: mountinfo(*points))
     sandbox.ensure_ready(ctx)
     assert ("exec", ctx.project.workspace_container, "cat", "/proc/self/mountinfo") in engine.calls
+
+
+def test_ensure_ready_refreshes_the_briefing_when_it_changes(
+    configured: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = FakeEngine()
+    ctx = running_sandbox(configured, engine, monkeypatch)
+    plan = make_plan(ctx)
+    points = [*(m.target for m in plan.mounts), *(t for _, t in plan.isolated)]
+    engine.on(("exec", ctx.project.workspace_container, "cat"), lambda args: mountinfo(*points))
+    claude = ("cp", ctx.project.workspace_container, "claude-code/CLAUDE.md")
+    sandbox.ensure_ready(ctx)
+    assert engine.calls.count(claude) == 1  # new notes
+    sandbox.ensure_ready(ctx)
+    assert engine.calls.count(claude) == 1  # unchanged, and the container kept its copy
+    monkeypatch.setattr(sandbox.briefing, "render", lambda *args: "other notes")
+    sandbox.ensure_ready(ctx)
+    assert engine.calls.count(claude) == 2
 
 
 def test_ensure_ready_does_not_check_a_container_it_starts(

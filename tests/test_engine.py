@@ -144,6 +144,16 @@ def test_tar_archive_sets_owner_and_mode() -> None:
         assert handle is not None and handle.read() == b"x\n"
 
 
+def test_tar_archive_adds_the_directories_of_nested_names() -> None:
+    files = {"a/b/c.md": "x\n", "a/d.md": "y\n"}
+    data = engine_mod.tar_archive(files, uid=0, gid=0, mode=0o644)
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        members = {m.name: m for m in tar.getmembers()}
+    assert list(members) == ["a", "a/b", "a/b/c.md", "a/d.md"]
+    assert members["a/b"].isdir() and members["a/b"].mode == 0o755
+    assert members["a/d.md"].isfile() and members["a/d.md"].mode == 0o644
+
+
 def _tar(name: str, *, data: bytes = b"", link: str | None = None) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:

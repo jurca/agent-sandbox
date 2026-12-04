@@ -12,6 +12,7 @@ import sys
 import tarfile
 import time
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 from typing import TypedDict
 
 from .config import UserConfig
@@ -379,9 +380,19 @@ def _json_or_none(text: str) -> object:
 
 
 def tar_archive(files: Mapping[str, str], *, uid: int, gid: int, mode: int = 0o600) -> bytes:
+    """Files (names may contain directories, which get entries of their own: mode 0755, the
+    same owner) for `cp -`."""
     buffer = io.BytesIO()
+    directories: set[str] = set()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for name, text in files.items():
+            for parent in reversed(PurePosixPath(name).parents[:-1]):
+                if str(parent) not in directories:
+                    directories.add(str(parent))
+                    info = tarfile.TarInfo(str(parent))
+                    info.type, info.uid, info.gid, info.mode = tarfile.DIRTYPE, uid, gid, 0o755
+                    info.mtime = int(time.time())
+                    tar.addfile(info)
             data = text.encode()
             info = tarfile.TarInfo(name)
             info.size, info.uid, info.gid, info.mode = len(data), uid, gid, mode

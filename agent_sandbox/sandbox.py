@@ -15,7 +15,7 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from . import approval, credentials, devcontainer, harnesses, proxyctl, secretfiles, trust
+from . import approval, briefing, credentials, devcontainer, harnesses, proxyctl, secretfiles, trust
 from .config import (
     DEFAULT_PROXY_BASE_IMAGE,
     DOCKERFILE,
@@ -667,6 +667,8 @@ def create_sandbox(ctx: Context, *, unsafe_sockets: bool = False) -> None:
         engine.run(*args)
         created.append(("container", project.workspace_container))
         trust.update(engine, project, settings.trusted_cas, refetch=True)
+        update_briefing(ctx)
+        briefing.install_for_claude(engine, project)
         harnesses.add_helper(engine, project.workspace_container)
         engine.run("start", project.workspace_container)
         fix_state_ownership(ctx, image.home)
@@ -858,11 +860,17 @@ def ensure_ready(ctx: Context, *, unsafe_sockets: bool = False) -> None:
         started = start_proxy(ctx, settings)
         # Before the workspace starts: its bundle must trust this run of the proxy.
         trust.update(engine, project, settings.trusted_cas, refetch=started)
+        if update_briefing(ctx) or state != "running":
+            briefing.install_for_claude(engine, project)
         if state != "running":
             # Again on every start: a container created before it existed gets it, and an
             # older version is replaced.
             harnesses.add_helper(engine, project.workspace_container)
             engine.run("start", project.workspace_container)
+
+
+def update_briefing(ctx: Context) -> bool:
+    return briefing.update(ctx.project, ctx.git_mode, ctx.config.protected, ctx.credential_specs)
 
 
 # --- running things in the container ----------------------------------------------------
@@ -947,6 +955,7 @@ def exec_env(
         "no_proxy": "localhost,127.0.0.1,::1",
         "GIT_OPTIONAL_LOCKS": "0",
         "AGENT_SANDBOX": "1",
+        briefing.ENV: briefing.PATH,
         **dict.fromkeys(trust.BUNDLE_ENV, trust.BUNDLE),
         **credentials.sandbox_env(ctx.project, ctx.credential_specs),
     }

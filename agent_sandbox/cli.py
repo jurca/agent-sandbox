@@ -304,6 +304,9 @@ scoped to what the agent needs: a fine-grained, short-lived one with the fewest 
 - Real values the server echoes back are replaced with the placeholder in response headers and
   bodies (requests with a credential ask for uncompressed responses for that). Request bodies
   and WebSocket messages are not checked.
+- The agent is told about its credentials in /etc/agent-sandbox/AGENTS.md (in
+  $AGENT_SANDBOX_BRIEFING), notes about the sandbox written at every start. Claude Code reads
+  them by itself (as /etc/claude-code/CLAUDE.md); point other harnesses at the file.
 """
 
 HELP_SECURITY = """\

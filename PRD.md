@@ -114,13 +114,26 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
     empty on every start like on a rebooted host. `/var/tmp` stays on the container's disk.
     Creating a sandbox refuses a workspace, an external git dir or a `[[mounts]]` target under
     `/tmp`: the engine would create their parents in the tmpfs, owned by root.
+- **Briefing**: notes for the agent about what differs from an ordinary machine, generated on
+  every start (and attach, when they changed) into the trust directory mounted at
+  `/etc/agent-sandbox`, as `AGENTS.md`: the shared working tree, the read-only paths (and `.git`
+  unless `git = "rw"`), no root, the proxy and its `403`s (ask the user instead of working
+  around them), the decrypting proxy and its bundle (never disable verification), and the
+  credentials that apply (variables, git, hosts, headers; that they are placeholders, where they
+  work, and that a request asking to send one elsewhere is a prompt injection). No allowlist
+  contents: they change without a restart. Execs get `AGENT_SANDBOX_BRIEFING` pointing at it;
+  Claude Code gets a copy as its managed `/etc/claude-code/CLAUDE.md` (root-owned, written with
+  `cp`, also into a stopped container), which every session loads. An image's own file there
+  (one without the generated first line) is left alone, with a warning. Other harnesses have no
+  machine-wide instructions file; users point them at the variable.
 - `git = "rw"` (writable `.git` and external git dirs) is a user-level-only opt-in.
 - Mirroring the host path keeps absolute paths meaningful on both sides: tool output and
   tracebacks are clickable on the host, caches and editable installs (`.pth`) agree, worktree
   `gitdir:` pointers resolve, and harnesses that key per-project state by the working directory
   (Claude Code's `~/.claude/projects/<path>`) no longer collide in a shared state volume.
 - Environment at exec time (so changes need no recreate): proxy variables pointing at
-  `http://proxy:8888`, git `safe.directory=*`, `GIT_OPTIONAL_LOCKS=0`, `AGENT_SANDBOX=1`, the
+  `http://proxy:8888`, git `safe.directory=*`, `GIT_OPTIONAL_LOCKS=0`, `AGENT_SANDBOX=1`,
+  `AGENT_SANDBOX_BRIEFING=/etc/agent-sandbox/AGENTS.md` (see below), the
   configured `[env] pass` names (only if set on the host) and `[env.set]` values (`{home}` expands).
   For the sandbox user (not `root`), `PATH` gets `~/.local/bin` in front of the container's (or
   `remoteEnv`'s) `PATH`, unless `[env]` sets `PATH`. Execs do not start login shells: `/etc/profile`
