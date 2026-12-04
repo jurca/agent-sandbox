@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from . import proxy
-from .config import ALLOW_BASE_FILE, ALLOW_EXTRA_FILE, BLOCK_FILE, PROJECT_DIR, PROXY_CONF_FILE
+from .config import ALLOW_BASE_FILE, ALLOW_EXTRA_FILE, DENY_FILE, PROJECT_DIR, PROXY_CONF_FILE
 from .engine import Engine
 from .project import Project
 from .util import SandboxError, atomic_write, eprint, runtime_dir
@@ -46,18 +46,24 @@ def read_allowlist(project: Project, name: str) -> list[str]:
 
 
 def read_allowlists(project: Project) -> tuple[list[str], list[str]]:
-    """allow.base and allow.extra, checked against the blocklist."""
+    """allow.base and allow.extra, checked against the denylist."""
     base = read_allowlist(project, ALLOW_BASE_FILE)
     extra = read_allowlist(project, ALLOW_EXTRA_FILE)
-    proxy.check_blocklist(
-        read_blocklist(project),
+    proxy.check_denylist(
+        read_denylist(project),
         {f"{PROJECT_DIR}/{ALLOW_BASE_FILE}": base, f"{PROJECT_DIR}/{ALLOW_EXTRA_FILE}": extra},
     )
     return base, extra
 
 
-def read_blocklist(project: Project) -> list[str]:
-    return read_allowlist(project, BLOCK_FILE)
+def read_denylist(project: Project) -> list[str]:
+    # Renamed in 0.4.0. Ignoring the old file would silently open the hosts it lists.
+    if (project.root / PROJECT_DIR / "block").exists():
+        raise SandboxError(
+            f"{PROJECT_DIR}/block was renamed to {PROJECT_DIR}/{DENY_FILE}. Rename the file "
+            f"(merge it into {DENY_FILE} if both exist) and approve the change."
+        )
+    return read_allowlist(project, DENY_FILE)
 
 
 def static_config(project: Project) -> str:
@@ -83,7 +89,7 @@ def render_tier(
         filter_path = f"{proxy.PROXY_DIR}/{tier}.filter"
         files[f"{tier}.filter"] = proxy.render_filter(entries, f"{tier} tier")
     upstream = proxy.upstream_lines(
-        env, allow_all=allow_all, allowlist=entries, blocklist=read_blocklist(project)
+        env, allow_all=allow_all, allowlist=entries, denylist=read_denylist(project)
     )
     files[f"{tier}.conf"] = proxy.render_config(
         static_config(project), subnet=subnet, filter_path=filter_path, upstream=upstream
@@ -110,7 +116,7 @@ def write_net_tier(
     allow_all: bool,
 ) -> list[str]:
     base, extra = read_allowlists(project)
-    proxy.check_blocklist(read_blocklist(project), {"--allow": extra_hosts})
+    proxy.check_denylist(read_denylist(project), {"--allow": extra_hosts})
     entries = proxy.merge_entries(base, extra, extra_hosts)
     files = render_tier(project, "net", entries=entries, subnet=subnet, allow_all=allow_all)
     push(engine, project, files)

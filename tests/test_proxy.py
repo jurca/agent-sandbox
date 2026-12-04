@@ -344,11 +344,11 @@ def test_upstream_lines_allow_all_without_host_proxy() -> None:
     assert route(lines, "10.1.1.2") == NULL
 
 
-def test_upstream_lines_blocklist_wins_in_every_mode() -> None:
-    block = [".ads.example.com", "10.5.5.5"]
+def test_upstream_lines_denylist_wins_in_every_mode() -> None:
+    deny = [".ads.example.com", "10.5.5.5"]
     for allow_all in (False, True):
         lines = upstream_lines(
-            CORP, allow_all=allow_all, allowlist=[".example.com", "10.5.5.5"], blocklist=block
+            CORP, allow_all=allow_all, allowlist=[".example.com", "10.5.5.5"], denylist=deny
         )
         assert route(lines, "ads.example.com") == NULL
         assert route(lines, "x.ads.example.com") == NULL
@@ -356,13 +356,13 @@ def test_upstream_lines_blocklist_wins_in_every_mode() -> None:
         assert route(lines, "www.example.com") == UP
 
 
-def test_upstream_lines_blocklist_without_host_proxy() -> None:
-    lines = upstream_lines(ProxyEnv(), blocklist=["ads.example.com"])
+def test_upstream_lines_denylist_without_host_proxy() -> None:
+    lines = upstream_lines(ProxyEnv(), denylist=["ads.example.com"])
     assert lines == ['Upstream http 0.0.0.0:0 "ads.example.com"']
 
 
 @pytest.mark.parametrize(
-    ("blocklist", "entry", "block"),
+    ("denylist", "entry", "deny"),
     [
         (["ads.example.com"], "ads.example.com", "ads.example.com"),
         ([".example.com"], "ads.example.com", ".example.com"),
@@ -371,25 +371,25 @@ def test_upstream_lines_blocklist_without_host_proxy() -> None:
         ([".example.com"], "example.com", ".example.com"),
         (["10.1.2.3"], "10.1.2.3", "10.1.2.3"),
         (["ads.example.com"], "www.example.com", None),
-        (["ads.example.com"], ".example.com", None),  # covers the blocked host, which stays closed
+        (["ads.example.com"], ".example.com", None),  # covers the denied host, which stays closed
         (["example.com"], ".example.com", None),
         ([".ads.example.com"], "example.com", None),
     ],
 )
-def test_blocked_by(blocklist: list[str], entry: str, block: str | None) -> None:
-    assert proxy.blocked_by(blocklist, entry) == block
+def test_denied_by(denylist: list[str], entry: str, deny: str | None) -> None:
+    assert proxy.denied_by(denylist, entry) == deny
 
 
-def test_check_blocklist() -> None:
-    proxy.check_blocklist(["ads.example.com"], {"allow.base": [".example.com", "a.org"]})
+def test_check_denylist() -> None:
+    proxy.check_denylist(["ads.example.com"], {"allow.base": [".example.com", "a.org"]})
     with pytest.raises(SandboxError) as info:
-        proxy.check_blocklist(
+        proxy.check_denylist(
             [".tracker.io"],
             {"allow.base": ["a.org"], "allow.extra": ["x.tracker.io", ".tracker.io"]},
         )
     message = str(info.value)
-    assert "allow.extra: x.tracker.io (blocked by .tracker.io)" in message
-    assert "allow.extra: .tracker.io (blocked by .tracker.io)" in message
+    assert "allow.extra: x.tracker.io (denied by .tracker.io)" in message
+    assert "allow.extra: .tracker.io (denied by .tracker.io)" in message
     assert "a.org" not in message
 
 

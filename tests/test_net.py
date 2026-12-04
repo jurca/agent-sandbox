@@ -97,17 +97,17 @@ def test_observed_allow_all_mode() -> None:
     assert seen.candidates() == [("pypi.org", 2)]
 
 
-def test_observed_blocklist_is_reported_but_never_a_candidate() -> None:
-    seen = Observed([".example.com"], allow_all=False, blocked=["ads.example.com", ".t.io"])
-    assert seen.add(LogEvent("request", "x.t.io")) == "blocked (blocklist): x.t.io"
+def test_observed_denylist_is_reported_but_never_a_candidate() -> None:
+    seen = Observed([".example.com"], allow_all=False, denied=["ads.example.com", ".t.io"])
+    assert seen.add(LogEvent("request", "x.t.io")) == "blocked (denylist): x.t.io"
     assert seen.add(LogEvent("refused", "x.t.io")) is None  # tinyproxy logs both
     ads = LogEvent("request", "ads.example.com")
-    assert seen.add(ads) == "blocked (blocklist): ads.example.com"
+    assert seen.add(ads) == "blocked (denylist): ads.example.com"
     assert seen.add(ads) is None
     assert seen.add(LogEvent("refused", "pypi.org")) == "blocked: pypi.org"
     assert seen.candidates() == [("pypi.org", 1)]
-    seen = Observed([], allow_all=True, blocked=[".t.io"])
-    assert seen.add(LogEvent("request", "t.io")) == "blocked (blocklist): t.io"
+    seen = Observed([], allow_all=True, denied=[".t.io"])
+    assert seen.add(LogEvent("request", "t.io")) == "blocked (denylist): t.io"
     seen.add(LogEvent("request", "pypi.org"))
     assert seen.candidates() == [("pypi.org", 1)]
 

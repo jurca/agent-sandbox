@@ -49,7 +49,7 @@ while [ ! -d "$config/.agent-sandbox" ]; do
     config=$(dirname "$config")
 done
 
-# Whether one of the given lists in it (allow.base, allow.extra, block) names the host: same
+# Whether one of the given lists in it (allow.base, allow.extra, deny) names the host: same
 # syntax as the proxy reads (`#` comments, `.domain` entries).
 listed() {
     host=$1
@@ -68,22 +68,22 @@ listed() {
     return 1
 }
 
-# The installer's hosts that the blocklist refuses: no network session can reach them.
+# The installer's hosts that the denylist refuses: no network session can reach them.
 url_host=${url#*://}
 url_host=${url_host%%/*}
-blocked=""
+denied=""
 for host in $url_host $extra_hosts; do
-    if listed "$host" block; then
-        blocked="$blocked $host"
+    if listed "$host" deny; then
+        denied="$denied $host"
     fi
 done
-if [ -n "$blocked" ]; then
+if [ -n "$denied" ]; then
     echo
-    echo "Cannot install $name: it needs hosts that .agent-sandbox/block refuses:"
-    for host in $blocked; do
+    echo "Cannot install $name: it needs hosts that .agent-sandbox/deny refuses:"
+    for host in $denied; do
         echo "  $host"
     done
-    echo "To install it, remove them from the blocklist on the host (and approve the change)."
+    echo "To install it, remove them from the denylist on the host (and approve the change)."
     exit 1
 fi
 

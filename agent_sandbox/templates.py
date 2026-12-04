@@ -130,11 +130,11 @@ ALLOW_EXTRA = """\
 # registry.npmjs.org
 """
 
-BLOCK = """\
+DENY = """\
 # Hosts the proxy always refuses, in every tier and with `net --allow-all`. Same syntax as
-# allow.base. An allowlist entry may not name a blocked host, but may cover one: with
-# `.example.com` allowed and `ads.example.com` blocked, only ads.example.com stays closed.
-# Blocked hosts are never offered for allow.extra. Example:
+# allow.base. An allowlist entry may not name a denied host, but may cover one: with
+# `.example.com` allowed and `ads.example.com` denied, only ads.example.com stays closed.
+# Denied hosts are never offered for allow.extra. Example:
 # telemetry.example.com
 """
 

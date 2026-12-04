@@ -62,7 +62,7 @@ def validate_static_config(text: str, where: str = "tinyproxy.conf") -> None:
         raise SandboxError(
             f"{where} sets directives that agent-sandbox generates itself:\n"
             + "\n".join(bad)
-            + "\nRemove them; use allow.base / allow.extra / block for hosts."
+            + "\nRemove them; use allow.base / allow.extra / deny for hosts."
         )
 
 
@@ -122,28 +122,28 @@ def host_allowed(entries: Iterable[str], host: str) -> bool:
     return False
 
 
-def blocked_by(blocklist: Iterable[str], entry: str) -> str | None:
-    """The blocklist entry that covers all of `entry` (the same spec or a wider one), if any."""
-    for block in blocklist:
-        if overlaps(entry, block) and narrower(entry, block) == entry:
-            return block
+def denied_by(denylist: Iterable[str], entry: str) -> str | None:
+    """The denylist entry that covers all of `entry` (the same spec or a wider one), if any."""
+    for deny in denylist:
+        if overlaps(entry, deny) and narrower(entry, deny) == entry:
+            return deny
     return None
 
 
-def check_blocklist(blocklist: Sequence[str], allowlists: Mapping[str, Sequence[str]]) -> None:
-    """Allowlist entries may not name blocked hosts. A wider entry with a blocked part is fine:
-    the blocked part stays closed (`.example.com` allowed, `ads.example.com` blocked)."""
+def check_denylist(denylist: Sequence[str], allowlists: Mapping[str, Sequence[str]]) -> None:
+    """Allowlist entries may not name denied hosts. A wider entry with a denied part is fine:
+    the denied part stays closed (`.example.com` allowed, `ads.example.com` denied)."""
     bad = [
-        f"  {where}: {entry} (blocked by {block})"
+        f"  {where}: {entry} (denied by {deny})"
         for where, entries in allowlists.items()
         for entry in entries
-        if (block := blocked_by(blocklist, entry))
+        if (deny := denied_by(denylist, entry))
     ]
     if bad:
         raise SandboxError(
-            "These allowlist entries name blocked hosts:\n"
+            "These allowlist entries name denied hosts:\n"
             + "\n".join(bad)
-            + "\nRemove them from the allowlist (or from the blocklist)."
+            + "\nRemove them from the allowlist (or from the denylist)."
         )
 
 
@@ -328,15 +328,15 @@ def upstream_lines(
     *,
     allow_all: bool = False,
     allowlist: Sequence[str] = (),
-    blocklist: Sequence[str] = (),
+    denylist: Sequence[str] = (),
 ) -> list[str]:
     """`Upstream` rules; tinyproxy applies the LAST matching one, so order matters.
 
     NO_PROXY hosts go direct. In allow-all mode the same hosts, and all private ranges,
     are null-routed instead (so the internal network stays closed), except for the parts the
-    allowlists name explicitly, which get their normal route back afterwards. Blocked hosts
+    allowlists name explicitly, which get their normal route back afterwards. Denied hosts
     are null-routed last, so nothing puts them back (the filter alone would let through a
-    blocked part of an allowlisted domain, and allow-all has no filter).
+    denied part of an allowlisted domain, and allow-all has no filter).
     """
     via = env.upstream.render() if env.upstream and not env.direct_all else None
     lines: list[str] = [f"Upstream {via}"] if via else []
@@ -356,7 +356,7 @@ def upstream_lines(
                 )
                 target = "none" if via is None or in_no_proxy else via
                 lines.extend(f'Upstream {target} "{item}"' for item in expand_spec(spec))
-    for spec in blocklist:
+    for spec in denylist:
         lines.extend(f'Upstream {NULL_ROUTE} "{item}"' for item in expand_spec(spec))
     return lines
 

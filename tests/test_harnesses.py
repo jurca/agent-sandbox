@@ -126,7 +126,7 @@ def make_workspace(tmp_path: Path, files: dict[str, str]) -> Path:
 
 
 @pytest.mark.parametrize(
-    ("choice", "block", "refused"),
+    ("choice", "deny", "refused"),
     [
         ("2", f"{RELEASES}\n", [RELEASES]),
         ("2", ".githubusercontent.com  # no GitHub content\n", [RAW, RELEASES]),
@@ -135,14 +135,14 @@ def make_workspace(tmp_path: Path, files: dict[str, str]) -> Path:
         ("3", "# registry.npmjs.org\nnpmjs.org\n", []),
     ],
 )
-def test_refuses_to_install_when_the_blocklist_closes_a_host(
-    tmp_path: Path, choice: str, block: str, refused: list[str]
+def test_refuses_to_install_when_the_denylist_closes_a_host(
+    tmp_path: Path, choice: str, deny: str, refused: list[str]
 ) -> None:
-    workspace = make_workspace(tmp_path, {"block": block})
+    workspace = make_workspace(tmp_path, {"deny": deny})
     out = run_helper(tmp_path, f"{choice}\n\n", cwd=workspace, status=1 if refused else 0)
     if refused:
         lines = out.splitlines()
-        start = next(i for i, line in enumerate(lines) if "block refuses:" in line) + 1
+        start = next(i for i, line in enumerate(lines) if "deny refuses:" in line) + 1
         assert [line.strip() for line in lines[start : start + len(refused)]] == refused
         assert "agent-sandbox net" not in out and "installer from" not in out
     else:
