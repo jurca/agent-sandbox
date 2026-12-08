@@ -42,6 +42,9 @@ class GitLayout:
 class Project:
     root: Path
     id: str
+    # False: a directory used without git (`require_repo = false`), possibly inside a
+    # repository whose `.git` the sandbox does not get.
+    repo: bool = True
 
     @property
     def workspace_container(self) -> str:
@@ -85,9 +88,9 @@ def make_id(root: Path) -> str:
     return f"{slugify(root.name)}-{digest}"
 
 
-def project_for(root: Path) -> Project:
+def project_for(root: Path, *, repo: bool = True) -> Project:
     root = root.resolve()
-    return Project(root=root, id=make_id(root))
+    return Project(root=root, id=make_id(root), repo=repo)
 
 
 def host_git(cwd: Path, *args: str, input: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -110,18 +113,59 @@ def git_toplevel(cwd: Path) -> Path | None:
     return Path(result.stdout.strip()).resolve()
 
 
-def find_project(cwd: Path) -> Project:
-    """The project for `cwd`, which must be the root of a git working tree."""
+REQUIRE_REPO_HINT = (
+    "To use this directory without git, set `require_repo = false` in the user config "
+    "(see `agent-sandbox help config`)."
+)
+
+
+def find_project(cwd: Path, *, require_repo: bool = True) -> Project:
+    """The project for `cwd`: the root of a git working tree, or with `require_repo` off, any
+    directory that is not too broad to share and not inside a git directory."""
     cwd = cwd.resolve()
     top = git_toplevel(cwd)
-    if top is None:
-        raise NotARepositoryError(f"{cwd} is not inside a git repository.")
-    if top != cwd:
+    if top == cwd:
+        return project_for(top)
+    if require_repo:
+        if top is None:
+            raise NotARepositoryError(f"{cwd} is not inside a git repository.\n{REQUIRE_REPO_HINT}")
         raise SandboxError(
             "Run agent-sandbox at the repository root, not in a subdirectory.\n"
-            f"  root: {top}\n  here: {cwd}"
+            f"  root: {top}\n  here: {cwd}\n{REQUIRE_REPO_HINT}"
         )
-    return project_for(top)
+    check_plain_workspace(cwd)
+    return project_for(cwd, repo=False)
+
+
+def too_broad(path: Path) -> bool:
+    """`/`, `/home`, the home directory and its parents: too much to share with an agent."""
+    home = Path.home().resolve()
+    return path in (Path("/"), Path("/home").resolve(), home) or path in home.parents
+
+
+def check_plain_workspace(root: Path) -> None:
+    """Refuse what a workspace without git must not be."""
+    if too_broad(root):
+        raise SandboxError(
+            f"Refusing to use {root} as a workspace: it is or holds a home directory."
+        )
+    if host_git(root, "rev-parse", "--is-inside-git-dir").stdout.strip() == "true":
+        raise SandboxError(f"Refusing to use {root} as a workspace: it is inside a git directory.")
+
+
+def ensure_git_placeholder(root: Path) -> None:
+    """The empty `.git` of a workspace without git and with `git = "ro"`, mounted read-only so
+    that the agent cannot plant a repository there whose hooks or configuration (fsmonitor)
+    git on the host would run. Git on the host ignores an empty `.git`."""
+    git_path = root / ".git"
+    if git_path.is_symlink() or (
+        git_path.exists() and (not git_path.is_dir() or any(git_path.iterdir()))
+    ):
+        raise SandboxError(
+            f"{git_path} exists, but git does not use it as a repository. Fix or remove it: in "
+            "a workspace without git, .git is an empty directory the sandbox cannot write."
+        )
+    git_path.mkdir(exist_ok=True)
 
 
 def git_layout(root: Path) -> GitLayout:

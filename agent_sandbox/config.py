@@ -133,6 +133,7 @@ class WorkspaceOverride(TypedDict, total=False):
     state_volume: str
     harness: list[list[str]]
     resources: ResourceLimits | Literal[False]
+    require_repo: bool
 
 
 @dataclass
@@ -141,6 +142,8 @@ class UserConfig:
     docker_context: str | None = None
     allow_rootful: bool = False
     git: str = "ro"
+    # False: any directory can be a workspace, used without git (see `find_project`).
+    require_repo: bool = True
     state_volume: str = "per-workspace"
     # Tried before the project's harness list: a personal preference among installed harnesses.
     harness: list[list[str]] = field(default_factory=list)
@@ -164,6 +167,9 @@ class UserConfig:
 
     def git_mode(self, workspace: Path) -> str:
         return self.workspaces.get(str(workspace), {}).get("git", self.git)
+
+    def repo_required(self, workspace: Path) -> bool:
+        return self.workspaces.get(str(workspace), {}).get("require_repo", self.require_repo)
 
     def state_scope(self, workspace: Path) -> str:
         return self.workspaces.get(str(workspace), {}).get("state_volume", self.state_volume)
@@ -517,6 +523,7 @@ def parse_user_config(data: TomlTable, where: str = "user config") -> UserConfig
             "docker_context",
             "allow_rootful",
             "git",
+            "require_repo",
             "state_volume",
             "workspaces",
             "proxy",
@@ -553,13 +560,17 @@ def parse_user_config(data: TomlTable, where: str = "user config") -> UserConfig
         config.allow_rootful = data["allow_rootful"]
     if "git" in data:
         config.git = _git_mode(data["git"], where)
+    if "require_repo" in data:
+        config.require_repo = _require_repo(data["require_repo"], where)
     if "state_volume" in data:
         config.state_volume = _state_scope(data["state_volume"], where)
     for path, table in _table(data, "workspaces", where).items():
         if not isinstance(table, dict):
             raise SandboxError(f'{where}: [workspaces."{path}"] must be a table.')
         _only(
-            table, {"git", "state_volume", "harness", "resources"}, f'{where} [workspaces."{path}"]'
+            table,
+            {"git", "require_repo", "state_volume", "harness", "resources"},
+            f'{where} [workspaces."{path}"]',
         )
         override: WorkspaceOverride = {}
         if "resources" in table:
@@ -573,6 +584,8 @@ def parse_user_config(data: TomlTable, where: str = "user config") -> UserConfig
             override["harness"] = _harness(table["harness"], f'{where} [workspaces."{path}"]')
         if "git" in table:
             override["git"] = _git_mode(table["git"], where)
+        if "require_repo" in table:
+            override["require_repo"] = _require_repo(table["require_repo"], where)
         if "state_volume" in table:
             override["state_volume"] = _state_scope(table["state_volume"], where)
         config.workspaces[path] = override
@@ -701,6 +714,12 @@ def _resources(value: object, where: str) -> ResourceLimits:
 def _git_mode(value: object, where: str) -> str:
     if not isinstance(value, str) or value not in ("ro", "rw"):
         raise SandboxError(f'{where}: git must be "ro" or "rw".')
+    return value
+
+
+def _require_repo(value: object, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise SandboxError(f"{where}: require_repo must be true or false.")
     return value
 
 

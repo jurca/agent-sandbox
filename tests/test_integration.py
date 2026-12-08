@@ -382,6 +382,66 @@ def test_workspace_under_tmp_is_refused(env: Env) -> None:
         shutil.rmtree(root.parent, ignore_errors=True)
 
 
+def test_workspaces_without_git(env: Env) -> None:
+    plain = env.base / "plain"
+    plain.mkdir()
+    make_repo(plain / "inner")
+    sub = make_repo(env.base / "outer") / "sub"
+    sub.mkdir()
+    for root in (plain, sub):
+        result = asb(env, root, "init", "--image", IMAGE)
+        assert result.code == 1 and "require_repo = false" in result.err
+    env.user_config.write_text(
+        "".join(f'[workspaces."{root}"]\nrequire_repo = false\n' for root in (plain, sub))
+    )
+    script = (
+        "git status >/dev/null 2>&1 || echo no-git;"
+        " git init -q . 2>/dev/null || echo init-refused;"
+        " ls -A .git | wc -l; echo x > made && echo shared;"
+        ' grep -q "not a git repository" "$AGENT_SANDBOX_BRIEFING" && echo briefed'
+    )
+    inner = (
+        "cd inner && git log --oneline | wc -l;"
+        " touch .git/hooks/x 2>/dev/null || echo hooks-read-only;"
+        " git commit -q --allow-empty -m x 2>/dev/null || echo commit-refused;"
+        " for p in .agent-sandbox/x .vscode/x .venv/x; do touch $p 2>/dev/null && echo $p; done;"
+        " echo protected; echo y > made-inner"
+    )
+    try:
+        for root in (plain, sub):
+            configure(root, env)
+            assert sh(env, root, script).split() == [
+                "no-git", "init-refused", "0", "shared", "briefed"
+            ]  # fmt: skip
+            assert (root / "made").read_text() == "x\n"
+            assert (root / ".git").is_dir() and not any((root / ".git").iterdir())
+        assert sh(env, plain, inner).split() == [
+            "1", "hooks-read-only", "commit-refused", "protected"
+        ]  # fmt: skip
+        assert (plain / "inner" / "made-inner").exists()
+        assert (plain / "inner" / ".agent-sandbox").is_dir() and (
+            plain / "inner" / ".vscode"
+        ).is_dir()
+        make_repo(plain / "later")  # cloned while the sandbox exists
+        result = asb(env, plain, "exec", "--", "true")
+        assert result.code == 1 and "repositories inside the workspace: later." in result.err
+        ok(env, plain, "recreate")
+        assert sh(env, plain, "touch later/.git/x 2>/dev/null || echo read-only") == "read-only\n"
+
+        # git = "rw": nothing is created or mounted, every repository is writable.
+        asb(env, env.base, "rm", make_id(plain), "--state")
+        (plain / ".git").rmdir()
+        env.user_config.write_text(f'[workspaces."{plain}"]\nrequire_repo = false\ngit = "rw"\n')
+        approve(env, plain)  # `rm --state` forgets the approval
+        assert sh(env, plain, inner).split() == ["1", "protected"]
+        assert git(plain / "inner", "log", "--oneline").count("\n") == 2
+        assert not (plain / ".git").exists()
+    finally:
+        env.user_config.unlink()
+        for root in (plain, sub):
+            asb(env, env.base, "rm", make_id(root), "--state")
+
+
 def test_state_dirs_belong_to_the_user_and_survive_recreate(env: Env, scratch: Path) -> None:
     out = sh(
         env,

@@ -437,6 +437,23 @@ def test_enforce_lists_everything_and_warns_about_running_sessions(repo: Path) -
     assert "sessions can read" in text and "Nothing was started" in text
 
 
+def test_without_repo_the_git_checks_are_skipped(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "unignored.env").symlink_to(secrets_root() / "x")
+    config = ProjectConfig(secrets_history_depth=5)
+    assert check(plain, ID, config, history=True, repo=False) == []
+    assert "git could not" in check(plain, ID, config, history=True)[0].problem
+
+
+def test_without_repo_adopt_moves_tracked_files(repo: Path) -> None:
+    (repo / "sub").mkdir()
+    (repo / "sub" / ".env").write_text("A=fake\n")
+    git(repo, "add", "-f", "sub/.env")
+    adopted = adopt(repo / "sub", ID, ProjectConfig(), dry_run=True, repo=False)
+    assert [(item.relative, item.target is not None) for item in adopted] == [(".env", True)]
+
+
 # --- adopt ------------------------------------------------------------------------------
 
 

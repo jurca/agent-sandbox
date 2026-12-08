@@ -350,8 +350,14 @@ def _history_findings(root: Path, project_id: str, config: ProjectConfig) -> lis
 # --- the checks -------------------------------------------------------------------------
 
 
-def check(root: Path, project_id: str, config: ProjectConfig, *, history: bool) -> list[Finding]:
-    """Everything that keeps this workspace from starting. `history`: creating the sandbox."""
+def check(
+    root: Path, project_id: str, config: ProjectConfig, *, history: bool, repo: bool = True
+) -> list[Finding]:
+    """Everything that keeps this workspace from starting. `history`: creating the sandbox.
+
+    Without a repository (`repo` false) the git checks do not apply: the agent cannot read
+    any history, nor commit.
+    """
     secrets = secrets_root().resolve()
     if root == secrets or root in secrets.parents:
         raise SandboxError(
@@ -381,9 +387,10 @@ def check(root: Path, project_id: str, config: ProjectConfig, *, history: bool) 
             findings.append(finding)
     for spec in config.mounts:
         findings += _mount_findings(spec, config)
-    findings += _git_findings(root, relative, config)
-    if history:
-        findings += _history_findings(root, project_id, config)
+    if repo:
+        findings += _git_findings(root, relative, config)
+        if history:
+            findings += _history_findings(root, project_id, config)
     return findings
 
 
@@ -442,8 +449,10 @@ def report(findings: list[Finding]) -> str:
     )
 
 
-def enforce(root: Path, project_id: str, config: ProjectConfig, *, history: bool) -> None:
-    findings = check(root, project_id, config, history=history)
+def enforce(
+    root: Path, project_id: str, config: ProjectConfig, *, history: bool, repo: bool = True
+) -> None:
+    findings = check(root, project_id, config, history=history, repo=repo)
     if findings:
         raise SandboxError(f"{report(findings)}\nNothing was started.")
 
@@ -482,12 +491,15 @@ def _replace_with_link(path: Path, target: Path) -> None:
         raise
 
 
-def adopt(root: Path, project_id: str, config: ProjectConfig, *, dry_run: bool) -> list[Adoption]:
-    """Move real secret files to the secrets directory and leave symlinks behind."""
+def adopt(
+    root: Path, project_id: str, config: ProjectConfig, *, dry_run: bool, repo: bool = True
+) -> list[Adoption]:
+    """Move real secret files to the secrets directory and leave symlinks behind. Tracked
+    ones are refused, unless the workspace has no repository (the agent cannot read history)."""
     matches = _scan(root, config, frozenset(config.isolated)).matches
     real = [path for path in matches if not path.is_symlink()]
     relative = [str(path.relative_to(root)) for path in real]
-    tracked, error = _tracked(root, relative)
+    tracked, error = _tracked(root, relative) if repo else (set(), "")
     if error:
         raise SandboxError(f"git could not list the secret files: {error}")
     directory = secrets_root().resolve() / project_id

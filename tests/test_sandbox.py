@@ -30,10 +30,18 @@ from agent_sandbox.project import (
     LABEL_WORKSPACE,
     project_for,
 )
-from agent_sandbox.sandbox import Context, compute_spec, make_plan, spec_differences, spec_hash
+from agent_sandbox.sandbox import (
+    Context,
+    Plan,
+    compute_spec,
+    make_plan,
+    shared_trees,
+    spec_differences,
+    spec_hash,
+)
 from agent_sandbox.util import SandboxError
 
-from .conftest import git
+from .conftest import git, make_repo
 from .fakes import FakeEngine
 
 IMAGE = "example/dev:1"
@@ -174,6 +182,104 @@ def test_plan_git_rw_only_from_user_config(configured: Path) -> None:
     plan = make_plan(make_ctx(configured, user=user))
     assert not plan.mounts[1].readonly
     assert plan.mounts[2].readonly  # .agent-sandbox stays read-only regardless
+
+
+def plain_ctx(tmp_path: Path, engine: FakeEngine | None = None, *, git: str = "ro") -> Context:
+    root = (tmp_path / "plain").resolve()
+    root.mkdir()
+    manage.init_project(project_for(root, repo=False), IMAGE)
+    ctx = make_ctx(root, engine, user=UserConfig(git=git))
+    ctx.project = project_for(root, repo=False)
+    return ctx
+
+
+OWN = (
+    ".agent-sandbox",
+    ".claude",
+    ".agents",
+    ".vscode",
+    ".idea",
+    ".devcontainer",
+    ".venv",
+    "node_modules",
+)
+
+
+def readonly_targets(plan: Plan, root: Path, below: str) -> list[str]:
+    return [
+        m.target.removeprefix(f"{root}/")
+        for m in plan.mounts
+        if m.readonly and m.target.startswith(f"{root}/{below}/")
+    ]
+
+
+def test_plan_without_repo_mounts_the_repositories_inside_read_only(tmp_path: Path) -> None:
+    ctx = plain_ctx(tmp_path)
+    root = ctx.project.root
+    make_repo(root / "a")
+    make_repo(root / "a" / ".venv" / "src" / "editable")  # inside a's isolated path: skipped
+    (root / "b" / "c").mkdir(parents=True)
+    (root / "b" / "c" / ".git").write_text("gitdir: /elsewhere\n")  # a worktree or submodule
+    make_repo(root / ".venv" / "dep")  # isolated: a volume, not shared
+    make_repo(root / ".claude" / "dep")  # protected: read-only anyway
+    plan = make_plan(ctx)
+    assert plan.repositories == ("a", "b/c")
+    assert plan.mounts[1] == BindMount(f"{root}/.git", f"{root}/.git", readonly=True)
+    assert readonly_targets(plan, root, "a") == [f"a/{rel}" for rel in (".git", *OWN)]
+    assert readonly_targets(plan, root, "b") == [f"b/c/{rel}" for rel in (".git", *OWN)]
+    [(tree, skip)] = shared_trees(ctx, plan)
+    assert tree == root and {".git", "a/.git", "a/.claude", "b/c/node_modules"} <= set(skip)
+    assert compute_spec(ctx, plan, None)["repositories"] == ["a", "b/c"]
+
+
+def test_plan_without_repo_and_git_rw_mounts_no_git(tmp_path: Path) -> None:
+    ctx = plain_ctx(tmp_path, git="rw")
+    root = ctx.project.root
+    make_repo(root / "a")
+    plan = make_plan(ctx)
+    assert not any(m.target.endswith("/.git") for m in plan.mounts)
+    assert plan.mounts[1].target == f"{root}/.agent-sandbox"
+    assert readonly_targets(plan, root, "a") == [f"a/{rel}" for rel in OWN]
+    [(tree, skip)] = shared_trees(ctx, plan)
+    assert tree == root and ".git" not in skip and "a/.git" not in skip and "a/.venv" in skip
+
+
+def test_plan_protects_repositories_inside_a_repository(configured: Path) -> None:
+    make_repo(configured / "vendor" / "lib")  # a gitignored clone, or a submodule
+    plan = make_plan(make_ctx(configured))
+    assert readonly_targets(plan, configured, "vendor") == [
+        f"vendor/lib/{rel}" for rel in (".git", *OWN)
+    ]
+    user = UserConfig(git="rw")
+    plan = make_plan(make_ctx(configured, user=user))
+    assert readonly_targets(plan, configured, "vendor") == [f"vendor/lib/{rel}" for rel in OWN]
+
+
+def test_plan_refuses_a_symlinked_git_inside(tmp_path: Path) -> None:
+    ctx = plain_ctx(tmp_path)
+    (ctx.project.root / "a").mkdir()
+    (ctx.project.root / "a" / ".git").symlink_to(tmp_path)
+    with pytest.raises(SandboxError, match="symlink"):
+        make_plan(ctx)
+
+
+def test_drift_names_new_repositories(tmp_path: Path) -> None:
+    engine = FakeEngine()
+    ctx = plain_ctx(tmp_path, engine)
+    make_repo(ctx.project.root / "old")
+    spec = compute_spec(ctx, make_plan(ctx), "sha256:base")
+    engine.add("container", ctx.project.workspace_container, {
+        LABEL_WORKSPACE: str(ctx.project.root),
+        LABEL_SPEC: spec_hash(spec),
+        LABEL_SPEC_JSON: json.dumps(spec),
+    })  # fmt: skip
+    engine.on(("image", "inspect", "--format"), lambda args: "sha256:base")
+    make_repo(ctx.project.root / "new")
+    del ctx.repositories  # found once per run of the CLI
+    with pytest.raises(SandboxError, match=r"(?s)changed: mounts, repositories\).*repositories "
+                       r"inside the workspace: new\. If the agent"):  # fmt: skip
+        sandbox.ensure_ready(ctx)
+    assert (ctx.project.root / ".git").is_dir()  # the placeholder, made before anything else
 
 
 def test_plan_shared_state_volume(configured: Path) -> None:
@@ -1127,7 +1233,7 @@ def test_ensure_ready_refreshes_the_briefing_when_it_changes(
     assert engine.calls.count(claude) == 1  # new notes
     sandbox.ensure_ready(ctx)
     assert engine.calls.count(claude) == 1  # unchanged, and the container kept its copy
-    monkeypatch.setattr(sandbox.briefing, "render", lambda *args: "other notes")
+    monkeypatch.setattr(sandbox.briefing, "render", lambda *args, **kwargs: "other notes")
     sandbox.ensure_ready(ctx)
     assert engine.calls.count(claude) == 2
 

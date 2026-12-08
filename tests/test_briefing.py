@@ -32,6 +32,25 @@ def test_render_without_credentials() -> None:
     assert "## Credentials" not in text
 
 
+def test_render_without_git() -> None:
+    text = briefing.render(Path("/w"), "ro", [], [], repo=False)
+    assert "not a git repository" in text and "`git init` fails" in text
+    assert "repositories inside" not in text  # none there
+    text = briefing.render(Path("/w"), "rw", [], [], repo=False)
+    assert "not a git repository" in text and "read-only directory" not in text
+
+
+def test_render_with_repositories_inside() -> None:
+    names = [f"r{i}" for i in range(7)]
+    text = briefing.render(Path("/w"), "ro", [], [], repositories=names, inside=[".git", ".vscode"])
+    assert (
+        "In the repositories inside the workspace (`r0`, `r1`, `r2`, `r3`, `r4` and 2 more), "
+        "`.git`, `.vscode` are read-only as well: history" in text
+    )
+    text = briefing.render(Path("/w"), "rw", [], [], repositories=["r"], inside=[".vscode"])
+    assert "(`r`), `.vscode` are read-only as well.\n" in text
+
+
 def test_render_with_git_rw_protected_paths_and_credentials() -> None:
     other = CredentialSpec("hidden", ("x.io",), ("env", "T"), headers=("X-Key",))
     text = briefing.render(Path("/w"), "rw", [".env", "secrets/"], [GITHUB, other])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import getpass
 import grp
 import hashlib
@@ -11,7 +12,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -44,6 +45,7 @@ from .mounts import (
     apply_acls,
     batches,
     ensure_mountpoint,
+    find_repositories,
     foreign_paths,
     scan_for_sockets,
     validate_extra_mounts,
@@ -57,6 +59,7 @@ from .project import (
     LABEL_STATE_SCOPE,
     GitLayout,
     Project,
+    ensure_git_placeholder,
     git_layout,
 )
 from .proxy import PROXY_ALIAS, ProxySettings
@@ -83,6 +86,15 @@ class Context:
     username: str
     groupname: str
     umask: int
+
+    @functools.cached_property
+    def repositories(self) -> tuple[str, ...]:
+        """The repositories inside the workspace, relative to its root. Their `.git` (with
+        `git = "ro"`), sandbox configuration, protected and isolated paths are mounted
+        read-only: the agent must not plant what git, the user's tools or agent-sandbox on
+        the host run there."""
+        own = (PROJECT_DIR, *self.config.protected, *self.config.isolated)
+        return tuple(find_repositories(self.project.root, own, own))
 
     @property
     def git_mode(self) -> str:
@@ -170,6 +182,19 @@ class Plan:
     volumes: list[tuple[str, str]]  # (volume name, path relative to the home directory)
     isolated: list[tuple[str, str]]  # (volume name, absolute path inside the workspace)
     ownership: str
+    repositories: tuple[str, ...] = ()  # inside the workspace, relative to it
+
+
+def readonly_in_repositories(ctx: Context) -> list[str]:
+    """What is read-only in each repository inside the workspace, relative to it."""
+    git = [".git"] if ctx.git_mode == "ro" else []
+    return [*git, PROJECT_DIR, *ctx.config.protected, *ctx.config.isolated]
+
+
+def nested_readonly(ctx: Context, repositories: Iterable[str]) -> list[str]:
+    """The paths, relative to the workspace root, mounted read-only in these repositories."""
+    own = readonly_in_repositories(ctx)
+    return [f"{repo}/{rel}" for repo in repositories for rel in own]
 
 
 def make_plan(ctx: Context, home: str | None = None) -> Plan:
@@ -180,16 +205,25 @@ def make_plan(ctx: Context, home: str | None = None) -> Plan:
     """
     project, readonly = ctx.project, ctx.git_mode == "ro"
     root = project.root
-    layout = git_layout(root)
-    mounts = [
-        BindMount(str(root), str(root), readonly=False),
-        BindMount(str(layout.git_path), str(root / ".git"), readonly=readonly),
-        BindMount(str(root / PROJECT_DIR), str(root / PROJECT_DIR), readonly=True),
-    ]
+    mounts = [BindMount(str(root), str(root), readonly=False)]
+    if project.repo:
+        layout = git_layout(root)
+        mounts.append(BindMount(str(layout.git_path), str(root / ".git"), readonly=readonly))
+    elif readonly:
+        # Without git, an empty `.git`, so that the agent cannot plant a repository there
+        # whose hooks or configuration git on the host would run.
+        layout = GitLayout(root / ".git", is_file=False)
+        mounts.append(BindMount(str(layout.git_path), str(root / ".git"), readonly=True))
+    else:
+        layout = GitLayout(root / ".git", is_file=False)  # not mounted: it is writable
+    mounts.append(BindMount(str(root / PROJECT_DIR), str(root / PROJECT_DIR), readonly=True))
     for rel in ctx.config.protected:
         path = workspace_path(root, rel)
         mounts.append(BindMount(str(path), str(path), readonly=True))
     mounts += [BindMount(str(d), str(d), readonly=readonly) for d in layout.external_dirs]
+    for rel in nested_readonly(ctx, ctx.repositories):
+        path = workspace_path(root, rel)
+        mounts.append(BindMount(str(path), str(path), readonly=True))
     mounts.append(BindMount(str(trust.host_dir(project)), trust.CONTAINER_DIR, readonly=True))
     mounts += validate_extra_mounts(
         ctx.config.mounts,
@@ -202,7 +236,7 @@ def make_plan(ctx: Context, home: str | None = None) -> Plan:
         (project.isolated_volume(rel), str(workspace_path(root, rel)))
         for rel in ctx.config.isolated
     ]
-    return Plan(layout, mounts, volumes, isolated, ownership_mode(ctx.engine))
+    return Plan(layout, mounts, volumes, isolated, ownership_mode(ctx.engine), ctx.repositories)
 
 
 # --- mounts that the host can take away ---------------------------------------------------
@@ -376,6 +410,8 @@ def compute_spec(ctx: Context, plan: Plan, base_id: str | None) -> dict[str, obj
         "tmp": "tmpfs",
     }
     # Only when used, so containers created before these existed keep their hash.
+    if plan.repositories:
+        spec["repositories"] = list(plan.repositories)
     if (digest := extension_digest(ctx)) is not None:
         spec["dockerfile"] = digest
     if limits := resource_limits(ctx):
@@ -604,6 +640,8 @@ def create_sandbox(ctx: Context, *, unsafe_sockets: bool = False) -> None:
         ensure_mountpoint(ctx.project.root, rel, file_ok=True)
     for rel in ctx.config.isolated:
         ensure_mountpoint(ctx.project.root, rel, file_ok=False)
+    for rel in nested_readonly(ctx, plan.repositories):
+        ensure_mountpoint(ctx.project.root, rel, file_ok=True)
 
     if plan.ownership == "acl":
         failed = share_workspace(ctx, plan, host_uid_for(image.uid_map, ctx.uid))
@@ -692,7 +730,12 @@ def share_workspace(ctx: Context, plan: Plan, host_uid: int) -> int:
 
 def shared_trees(ctx: Context, plan: Plan) -> list[tuple[Path, tuple[str, ...]]]:
     """Host trees the sandbox user may write, each with the paths (relative to it) to skip."""
-    skip = (PROJECT_DIR, *ctx.config.protected, *ctx.config.isolated)
+    skip = (
+        PROJECT_DIR,
+        *ctx.config.protected,
+        *ctx.config.isolated,
+        *nested_readonly(ctx, plan.repositories),
+    )
     if ctx.git_mode != "rw":
         return [(ctx.project.root, (".git", *skip))]
     return [(ctx.project.root, skip), *((d, ()) for d in plan.layout.external_dirs)]
@@ -820,8 +863,13 @@ def ensure_ready(ctx: Context, *, unsafe_sockets: bool = False) -> None:
     engine, project = ctx.engine, ctx.project
     with project_lock(project):
         approval.ensure_approved(project)
+        if not project.repo and ctx.git_mode == "ro":
+            # Every time: the host may have removed it, and the container needs it to start.
+            ensure_git_placeholder(project.root)
         info = engine.inspect("container", project.workspace_container)
-        secretfiles.enforce(project.root, project.id, ctx.config, history=info is None)
+        secretfiles.enforce(
+            project.root, project.id, ctx.config, history=info is None, repo=project.repo
+        )
         if info is None:
             create_sandbox(ctx, unsafe_sockets=unsafe_sockets)
             return
@@ -843,7 +891,7 @@ def ensure_ready(ctx: Context, *, unsafe_sockets: bool = False) -> None:
             raise SandboxError(
                 "The sandbox container no longer matches its configuration "
                 f"(changed: {changed}).\nRun `agent-sandbox recreate` to apply it; the workspace "
-                "files and harness state are kept."
+                "files and harness state are kept." + new_repositories_note(plan, old)
             )
         if not engine.exists("network", project.network):
             raise SandboxError("The sandbox network is missing. Run `agent-sandbox recreate`.")
@@ -869,8 +917,31 @@ def ensure_ready(ctx: Context, *, unsafe_sockets: bool = False) -> None:
             engine.run("start", project.workspace_container)
 
 
+def new_repositories_note(plan: Plan, old: dict[str, object]) -> str:
+    """Repositories that appeared inside the workspace since its container was made. What is
+    read-only in them is so only after `recreate`, and the agent may have made one, or put one
+    in place of a repository it moved away (a rename moves the mounts along)."""
+    before = old.get("repositories")
+    known = set(before) if isinstance(before, list) else set()
+    new = [repo for repo in plan.repositories if repo not in known]
+    if not new:
+        return ""
+    return (
+        f"\nNew repositories inside the workspace: {', '.join(new)}. If the agent made one, "
+        "check its .git/config, .git/hooks and protected paths (.claude, ...) before you use "
+        "it on the host."
+    )
+
+
 def update_briefing(ctx: Context) -> bool:
-    return briefing.update(ctx.project, ctx.git_mode, ctx.config.protected, ctx.credential_specs)
+    return briefing.update(
+        ctx.project,
+        ctx.git_mode,
+        ctx.config.protected,
+        ctx.credential_specs,
+        repositories=ctx.repositories,
+        inside=readonly_in_repositories(ctx),
+    )
 
 
 # --- running things in the container ----------------------------------------------------

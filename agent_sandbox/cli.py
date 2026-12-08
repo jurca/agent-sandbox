@@ -8,11 +8,11 @@ import sys
 from pathlib import Path
 
 from . import approval, manage, secretfiles, setup
-from .config import CONFIG_FILE, PROJECT_DIR, load_project_config, load_user_config
+from .config import CONFIG_FILE, PROJECT_DIR, UserConfig, load_project_config, load_user_config
 from .engine import Engine, detect_engine
 from .images import ensure_proxy_image
 from .net import run_net, stop_net
-from .project import NotARepositoryError, Project, find_project, git_toplevel
+from .project import REQUIRE_REPO_HINT, NotARepositoryError, Project, find_project, git_toplevel
 from .sandbox import (
     build_context,
     ensure_ready,
@@ -43,7 +43,8 @@ container (mitmproxy) that allows a short list of hosts.
 USAGE
   agent-sandbox                     Create the sandbox if needed, start it, run the setup
                                     commands that have not run yet, then the harness.
-                                    Run it at the root of a git repository.
+                                    Run it at the root of a git repository (or anywhere,
+                                    with `require_repo = false`: see `help config`).
   agent-sandbox [--image IMAGE] URL [DIR]
                                     Outside a repository: clone URL, then do the same. With
                                     --image, a repository without {PROJECT_DIR}/ is initialised.
@@ -165,10 +166,13 @@ User-level configuration: ~/.config/agent-sandbox/config.toml (never in the repo
   allow_rootful = false                      rootful engines need an explicit opt-in
   git = "ro" | "rw"                          writable .git is a host-side risk, so it can only
                                              be set here
+  require_repo = true                        false: any directory (also a repository's
+                                             subdirectory) can be a workspace, used without
+                                             git; never /, /home, ~ or a parent of ~
   state_volume = "per-workspace" | "NAME"    "NAME" shares harness logins between workspaces
   harness = ["copilot"]                      harnesses tried before the project's list
-  [workspaces."/abs/path"]                   per-workspace overrides of git, state_volume,
-                                             harness and resources
+  [workspaces."/abs/path"]                   per-workspace overrides of git, require_repo,
+                                             state_volume, harness and resources
   [resources]                                opt-in limits for every sandbox; the table alone
     pids = 4096  memory = "4g"  cpus = 4     applies these defaults, `false` lifts one, and
                                              `resources = false` in [workspaces."..."] all;
@@ -338,6 +342,18 @@ SECURITY NOTES
   container, but files the agent wrote (scripts, Makefiles, .envrc) are yours to inspect
   before you run them. Gitignored files do not show up in `git diff`; that is why
   .claude/settings.local.json is protected and virtualenvs are isolated, not shared.
+- Repositories inside the workspace (submodules, clones, or every project in a directory of
+  them) get the same: their `.agent-sandbox/`, protected and isolated paths are read-only (not
+  separate volumes; missing ones are created empty), and so is their `.git` unless
+  `git = "rw"`. They are found when the container is created: one that appears later is
+  unprotected until `recreate` (which is asked for, and names it). The agent can also make one,
+  or move a repository away and make one in its place: check the .git/config, .git/hooks and
+  protected paths of repositories you did not make before using them on the host.
+- A workspace used without git (`require_repo = false`) gets none of git's help: no `git diff`
+  to review the agent's changes, no history for the secret file checks, and in a repository's
+  subdirectory the protected paths at its root are not protected (they are outside the
+  workspace). Unless `git = "rw"`, its own `.git` is an empty read-only directory, so that the
+  agent cannot plant a repository there whose hooks or configuration git on the host would run.
 - The sandbox cannot protect you from code you run yourself. Tests run on the host by
   pre-commit, build scripts, CI jobs (with their tokens and deploy keys): anything the agent wrote
   runs with full rights there and could exfiltrate secrets. Review before running.
@@ -427,9 +443,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _find_project(cwd: Path, user: UserConfig | None = None) -> Project:
+    cwd = cwd.resolve()
+    user = user or load_user_config()
+    return find_project(cwd, require_repo=user.repo_required(cwd))
+
+
 def _engine_and_project() -> tuple[Engine, Project]:
-    project = find_project(Path.cwd())
-    return detect_engine(load_user_config()), project
+    user = load_user_config()
+    project = _find_project(Path.cwd(), user)
+    return detect_engine(user), project
 
 
 def _default(argv: list[str]) -> int:
@@ -440,12 +463,14 @@ def _default(argv: list[str]) -> int:
     parser.add_argument("dir", nargs="?")
     args = parser.parse_args(argv)
 
-    cwd = Path.cwd()
-    if git_toplevel(cwd) is None:
+    cwd = Path.cwd().resolve()
+    require_repo = load_user_config().repo_required(cwd)
+    if git_toplevel(cwd) is None and (args.url or args.image or require_repo):
         if not args.url:
             raise NotARepositoryError(
                 "Not inside a git repository.\n"
                 "Clone one: agent-sandbox [--image IMAGE] URL [DIR]   (see `agent-sandbox help`)"
+                + (f"\n{REQUIRE_REPO_HINT}" if require_repo else "")
             )
         root = manage.clone_repository(args.url, args.dir)
         os.chdir(root)
@@ -465,7 +490,7 @@ def _default(argv: list[str]) -> int:
                 "URL, DIR and --image are only used outside a git repository "
                 "(use `agent-sandbox init --image IMAGE` here)."
             )
-        project = find_project(cwd)
+        project = find_project(cwd, require_repo=require_repo)
     ctx = build_context(project)
     ensure_ready(ctx, unsafe_sockets=args.unsafe)
     setup.before_harness(ctx)
@@ -474,7 +499,7 @@ def _default(argv: list[str]) -> int:
 
 
 def _cmd_net(args: argparse.Namespace) -> int:
-    ctx = build_context(find_project(Path.cwd()))
+    ctx = build_context(_find_project(Path.cwd()))
     if args.stop:
         stop_net(ctx)
         return 0
@@ -505,7 +530,7 @@ def _cmd_rm(args: argparse.Namespace) -> int:
 
 
 def _cmd_recreate(args: argparse.Namespace) -> int:
-    ctx = build_context(find_project(Path.cwd()))
+    ctx = build_context(_find_project(Path.cwd()))
     with project_lock(ctx.project):
         for item in remove_by_id(ctx.engine, ctx.project.id, state=False):
             eprint(f"removed {item}")
@@ -515,7 +540,7 @@ def _cmd_recreate(args: argparse.Namespace) -> int:
 
 
 def _cmd_rebuild(args: argparse.Namespace) -> int:
-    ctx = build_context(find_project(Path.cwd()))
+    ctx = build_context(_find_project(Path.cwd()))
     with project_lock(ctx.project):
         approval.ensure_approved(ctx.project)  # the build reads the Dockerfile, .devcontainer/
     image = workspace_image(ctx, rebuild=True, pull=args.pull)
@@ -528,23 +553,29 @@ def _cmd_rebuild(args: argparse.Namespace) -> int:
 
 
 def _cmd_secrets(args: argparse.Namespace) -> int:
-    project = find_project(Path.cwd())
+    project = _find_project(Path.cwd())
     with project_lock(project):
         approval.ensure_approved(project)  # its patterns decide what moves and what passes
         config = load_project_config(project.root)
         if args.action == "rotated":
+            if not project.repo:
+                raise SandboxError("This workspace is used without git: it has no history.")
             secretfiles.record_rotated(project.root, project.id, args.paths, config)
             print("Recorded.")
             return 0
         if args.action == "adopt":
-            for item in secretfiles.adopt(project.root, project.id, config, dry_run=args.dry_run):
+            for item in secretfiles.adopt(
+                project.root, project.id, config, dry_run=args.dry_run, repo=project.repo
+            ):
                 if item.target is None:
                     print(f"{item.relative}: not moved: {item.refused}")
                 else:
                     print(f"{item.relative} -> {item.target}")
             if args.dry_run:
                 return 0
-        findings = secretfiles.check(project.root, project.id, config, history=True)
+        findings = secretfiles.check(
+            project.root, project.id, config, history=True, repo=project.repo
+        )
     if findings:
         print(secretfiles.report(findings))
         return 1
@@ -580,7 +611,7 @@ def _dispatch(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
     cmd = args.command
     if cmd == "init":
-        project = find_project(Path.cwd())
+        project = _find_project(Path.cwd())
         written = manage.init_project(project, args.image, force=args.force)
         for path in written:
             print(f"wrote {path.relative_to(project.root)}")
@@ -588,7 +619,7 @@ def _dispatch(argv: list[str]) -> int:
         print("Review allow.base, then run `agent-sandbox`.")
         return 0
     if cmd in ("exec", "root"):
-        ctx = build_context(find_project(Path.cwd()))
+        ctx = build_context(_find_project(Path.cwd()))
         ensure_ready(ctx, unsafe_sockets=args.unsafe)
         if cmd == "root":
             run_in_container(ctx, root=True)
@@ -601,7 +632,7 @@ def _dispatch(argv: list[str]) -> int:
     if cmd == "net":
         return _cmd_net(args)
     if cmd == "setup":
-        ctx = build_context(find_project(Path.cwd()))
+        ctx = build_context(_find_project(Path.cwd()))
         ensure_ready(ctx, unsafe_sockets=args.unsafe)
         setup.ensure_setup(ctx, force=True)
         eprint("Setup finished.")
@@ -624,7 +655,7 @@ def _dispatch(argv: list[str]) -> int:
         return 0
     if cmd == "prune":
         return manage.prune(keep_state=args.keep_state)
-    ctx = build_context(find_project(Path.cwd()))
+    ctx = build_context(_find_project(Path.cwd()))
     if cmd == "status":
         manage.status(ctx)
         return 0

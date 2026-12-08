@@ -297,6 +297,17 @@ def test_user_config_defaults() -> None:
         "per-workspace",
     )
     assert cfg.docker_context is None
+    assert cfg.repo_required(Path("/w"))
+
+
+def test_user_config_require_repo() -> None:
+    cfg = parse_user_config(
+        {"require_repo": False, "workspaces": {"/w/a": {"require_repo": True}, "/w/b": {}}}
+    )
+    assert cfg.repo_required(Path("/w/a"))
+    assert not cfg.repo_required(Path("/w/b"))
+    cfg = parse_user_config({"workspaces": {"/w/a": {"require_repo": False}}})
+    assert not cfg.repo_required(Path("/w/a")) and cfg.repo_required(Path("/w/b"))
 
 
 def test_user_config_overrides() -> None:
@@ -326,6 +337,8 @@ def test_user_config_overrides() -> None:
         {"engine": "lxc"},
         {"allow_rootful": "yes"},
         {"git": "readonly"},
+        {"require_repo": "no"},
+        {"workspaces": {"/w": {"require_repo": 0}}},
         {"state_volume": "Bad Name"},
         {"workspaces": {"/w": {"image": "x"}}},
         {"workspaces": {"/w": "ro"}},

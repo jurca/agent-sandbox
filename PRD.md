@@ -246,15 +246,54 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
 
 ### User: `~/.config/agent-sandbox/config.toml` (never in the repo)
 
-`engine`, `docker_context`, `allow_rootful`, `git` (`ro`/`rw`), `state_volume`
+`engine`, `docker_context`, `allow_rootful`, `git` (`ro`/`rw`), `require_repo` (default true;
+see "Workspaces without git" below), `state_volume`
 (`per-workspace` or a shared name), `harness` (tried before the project's list),
-`[workspaces."/abs/path"]` overrides (`git`, `state_volume`, `harness`), `[proxy] base_image`,
+`[workspaces."/abs/path"]` overrides (`git`, `require_repo`, `state_volume`, `harness`,
+`resources`), `[proxy] base_image`,
 `[tls] ca_files` (absolute or `~` paths of PEM files with CA certificates, e.g. a company's
 internal CA) and `[tls] passthrough` (added to the project's list), `[credentials.NAME]` (§5,
 "Credentials"), `devcontainer_cli` (command list, default `["devcontainer"]`).
 Shared state volumes belong to no single workspace: `rm --state` and `prune` keep them (with a note)
 and `ls` does not list them.
 Env overrides: `AGENT_SANDBOX_CONFIG_DIR`, `_STATE_DIR`, `_RUNTIME_DIR`, `AGENT_SANDBOX_ALLOW_ROOTFUL`.
+
+### Workspaces without git
+
+`require_repo = false` (on request, despite its drawbacks) makes any directory a workspace: one
+outside a repository, or a repository's subdirectory, or a directory of repositories such as
+`~/projects`. Such a workspace is used without git: the parent repository's `.git` is not
+mounted, and the secret file checks skip their git parts (ignore rules, tracked files,
+history). Refused: `/`, `/home`, the home directory and its parents (compared after resolving
+symlinks), and directories inside a git directory.
+
+With `git = "ro"` (the default), the workspace's own `.git` must be missing or an empty
+directory. It is created on the host at every start and mounted read-only, so that the agent
+cannot plant a repository there whose hooks or configuration (fsmonitor) git on the host would
+run; git on the host ignores an empty `.git`. With `git = "rw"` it is neither created nor
+mounted. Repositories inside are handled as in any workspace (below). Lost: `git diff` for
+review, and the protected paths at a parent repository's root.
+
+### Repositories inside the workspace
+
+In any workspace, a directory below the root with a `.git` entry (a submodule, a gitignored
+clone, a worktree, or every project in a directory of repositories) is a repository the user
+may use on the host, so the agent must not plant what git or the user's tools run there:
+- its `.git` (unless `git = "rw"`), `.agent-sandbox/`, protected and isolated paths are mounted
+  read-only at their host paths. Isolated paths are not volumes there: a directory of repositories
+  is expected to share one virtualenv or `node_modules` at its root. Missing ones are created empty
+  before the container is (git ignores empty directories), and they keep their ACLs (rootless
+  docker).
+- They are found by a walk of the workspace when the plan is made (once per run), which skips
+  `.git` directories, symlinks, the root's `.agent-sandbox/`, protected and isolated paths, and
+  each repository's own (a virtualenv holds the clones of editable VCS installs). A `.git` symlink
+  is refused.
+- The list is part of the spec (`repositories`, only when not empty), so a repository that
+  appears later is drift: `recreate` is asked for, and the message names the new repositories,
+  which the agent may have made (or put in place of one it moved away: a rename moves mounts
+  along). Until then it is unprotected, like any repository the agent creates. A moved one
+  shows up as a lost mount while the container runs.
+- The agent's briefing names them (the first few) and what is read-only in them.
 
 ### Trust on first use
 
@@ -630,7 +669,7 @@ others become the default (or empty) with a warning; anything else is left as is
 
 | Command | Behaviour |
 |---|---|
-| (none) | at a repo root: create if needed, start (and the proxy), exec the harness |
+| (none) | at a repo root (anywhere with `require_repo = false`): create if needed, start (and the proxy), exec the harness |
 | `[--image IMG] URL [DIR]` | outside a repo: `git clone` (ext transport disabled), `init` if `--image` given, then as above |
 | `init --image IMG [--force]` | create `.agent-sandbox/` |
 | `exec [--] CMD...` | run a command as the sandbox user |
@@ -651,7 +690,7 @@ others become the default (or empty) with a warning; anything else is left as is
 | `repair` | reclaim workspace files owned by the sandbox user's sub-uid, re-apply ACLs and volume-root ownership, clear the deadline if no live `net` process owns it |
 | `help [config|network|security|COMMAND]` | built-in help is the single source of documentation |
 
-Rules: running in a subdirectory of a repo is an error; per-project lock (flock) serialises creation;
+Rules: running in a subdirectory of a repo is an error unless `require_repo = false`; per-project lock (flock) serialises creation;
 creation rolls back what it created on failure; at most one network session per workspace.
 
 ## 8. Safety checks

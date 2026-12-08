@@ -118,6 +118,34 @@ def workspace_path(root: Path, rel: str) -> Path:
     return path
 
 
+def find_repositories(root: Path, exclude: Iterable[str], inside: Iterable[str]) -> list[str]:
+    """The repositories below `root` (not `root` itself), relative to it and sorted: the
+    directories with a `.git` entry (repositories, worktrees, submodules).
+
+    `exclude` holds paths relative to `root` that are not searched, `inside` paths relative to
+    each repository found that are not searched either (its protected and isolated paths: a
+    virtualenv holds the clones of editable VCS installs). Symlinks are not followed. A
+    directory that cannot be read is skipped (the secret file checks refuse it).
+    """
+    inside = tuple(inside)
+    skipped = set(exclude)
+    found: list[str] = []
+    for current, dirnames, filenames in os.walk(root, followlinks=False):
+        rel = os.path.relpath(current, root)
+        prefix = "" if rel == "." else rel + "/"
+        if prefix and (".git" in dirnames or ".git" in filenames):
+            found.append(rel)
+            skipped.update(prefix + path for path in inside)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d != ".git"
+            and prefix + d not in skipped
+            and not os.path.islink(os.path.join(current, d))
+        ]
+    return sorted(found)
+
+
 def ensure_mountpoint(root: Path, rel: str, *, file_ok: bool) -> Path:
     """`root/rel`, created as an empty directory when missing."""
     path = workspace_path(root, rel)

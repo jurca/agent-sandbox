@@ -48,6 +48,25 @@ GIT_READONLY = """\
   branches, stashing and fetching do not. Leave those to the user.
 """
 
+GIT_NONE = """\
+- The workspace is not a git repository (if it is part of one, its `.git` is outside the
+  sandbox).
+"""
+
+GIT_NONE_READONLY = """\
+- The workspace is not a git repository (if it is part of one, its `.git` is outside the
+  sandbox), and its `.git` is an empty read-only directory, so `git init` fails there.
+"""
+
+INSIDE = """\
+- In the repositories inside the workspace ({names}), {paths} are read-only as well{git}.
+"""
+INSIDE_GIT = (
+    ": history, `diff`, `log` and `status` work there; committing, staging, switching "
+    "branches, stashing and fetching do not. Leave those to the user"
+)
+INSIDE_NAMES = 5
+
 NETWORK = """\
 ## Network
 
@@ -100,13 +119,28 @@ def _credential(spec: CredentialSpec) -> str:
 
 
 def render(
-    root: Path, git_mode: str, protected: Sequence[str], specs: Sequence[CredentialSpec]
+    root: Path,
+    git_mode: str,
+    protected: Sequence[str],
+    specs: Sequence[CredentialSpec],
+    *,
+    repo: bool = True,
+    repositories: Sequence[str] = (),
+    inside: Sequence[str] = (),
 ) -> str:
+    """`repositories`: those inside the workspace; `inside`: what is read-only in each."""
     readonly = ", ".join(f"`{rel}`" for rel in [".agent-sandbox/", *protected])
     readonly += " are" if protected else " (the sandbox's configuration) is"
     parts = [
         INTRO,
-        FILES.format(root=root, readonly=readonly) + (GIT_READONLY if git_mode != "rw" else ""),
+        FILES.format(root=root, readonly=readonly)
+        + {
+            (True, "ro"): GIT_READONLY,
+            (True, "rw"): "",
+            (False, "ro"): GIT_NONE_READONLY,
+            (False, "rw"): GIT_NONE,
+        }[repo, git_mode]
+        + _inside(repositories, inside),
         NETWORK.format(bundle=trust.BUNDLE),
     ]
     if specs:
@@ -114,15 +148,36 @@ def render(
     return f"{MARKER}\n\n" + "\n".join(parts)
 
 
+def _inside(repositories: Sequence[str], inside: Sequence[str]) -> str:
+    if not repositories or not inside:
+        return ""
+    names = ", ".join(f"`{name}`" for name in repositories[:INSIDE_NAMES])
+    if len(repositories) > INSIDE_NAMES:
+        names += f" and {len(repositories) - INSIDE_NAMES} more"
+    paths = ", ".join(f"`{rel}`" for rel in inside)
+    return INSIDE.format(names=names, paths=paths, git=INSIDE_GIT if ".git" in inside else "")
+
+
 def update(
     project: Project,
     git_mode: str,
     protected: Sequence[str],
     specs: Sequence[CredentialSpec],
+    *,
+    repositories: Sequence[str] = (),
+    inside: Sequence[str] = (),
 ) -> bool:
     """Write the briefing for the next execs; returns whether it changed."""
     target = trust.prepare(project) / NAME
-    text = render(project.root, git_mode, protected, specs)
+    text = render(
+        project.root,
+        git_mode,
+        protected,
+        specs,
+        repo=project.repo,
+        repositories=repositories,
+        inside=inside,
+    )
     if target.exists() and target.read_text() == text:
         return False
     atomic_write(target, text, mode=0o644)
