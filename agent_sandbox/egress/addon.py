@@ -26,6 +26,7 @@ from mitmproxy.proxy import server_hooks
 
 from .inject import Scrubber, carried, swap
 from .policy import (
+    MAX_DETAIL,
     Event,
     Upstream,
     client_allowed,
@@ -81,6 +82,8 @@ class Gate:
         self.tiers = Tiers(directory)
         self._task: asyncio.Task[None] | None = None
         self._trusted = ""
+        # Client connection id -> why its tunnel cannot be opened (see `_resolve`).
+        self._unreachable: dict[str, str] = {}
 
     # --- tiers ---
 
@@ -123,13 +126,38 @@ class Gate:
         if policy is None or not client_allowed(policy, client.peername[0]):
             client.error = "not a client of this proxy"
 
-    def http_connect(self, flow: http.HTTPFlow) -> None:
+    async def http_connect(self, flow: http.HTTPFlow) -> None:
         if flow.server_conn.timestamp_start is not None:
             # mitmproxy opens the tunnel on this connection object, whose route can no longer
             # change once it was used.
             self._refuse(flow, 400, "CONNECT after another request on the same connection")
             return
         self._route(flow, connect=True)
+        if flow.response is None and flow.server_conn.via == DIRECT:
+            await self._resolve(flow)
+
+    async def _resolve(self, flow: http.HTTPFlow) -> None:
+        """Check that the name of a tunnel to the direct helper resolves. The helper accepts
+        every tunnel before it connects, so all it could do about such a name is close the
+        tunnel, which the client would only see as `connection closed`. The tunnel is
+        accepted all the same, and its server connection fails with the reason: the client
+        gets that in a 502 in the tunnel, which tools show more readily than a refused
+        CONNECT."""
+        host, port = flow.request.host, flow.request.port
+        if _is_ip(host):
+            return
+        if (reason := await _resolve_error(host, port)) is not None:
+            print(Event(normalize_host(host), port, "unresolved", reason).line(), flush=True)
+            self._unreachable[flow.client_conn.id] = (
+                f"agent-sandbox: the proxy cannot resolve {host} ({reason})"
+            )
+
+    def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
+        if reason := self._unreachable.get(data.client.id):
+            data.server.error = reason
+
+    def client_disconnected(self, client: connection.Client) -> None:
+        self._unreachable.pop(client.id, None)
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         stream_request(flow)
@@ -230,6 +258,15 @@ class Gate:
         if policy is not None and address is not None and passed_through(policy, address[0]):
             data.ignore_connection = True
 
+    def tls_failed_server(self, data: tls.TlsData) -> None:
+        """Report servers whose certificate we cannot verify (a private CA belongs in
+        `[tls] ca_files`). mitmproxy answers the request with a 502 that names the error."""
+        error, address = data.conn.error or "", data.context.server.address
+        _, found, reason = error.partition("Certificate verify failed: ")
+        if found and address is not None:
+            host, port = normalize_host(address[0]), address[1]
+            print(Event(host, port, "unverified", reason[:MAX_DETAIL]).line(), flush=True)
+
     def tls_failed_client(self, data: tls.TlsData) -> None:
         """Report clients that refuse our certificate: they need the workspace's CA bundle
         (or the host goes on the pass-through list)."""
@@ -287,7 +324,10 @@ class Direct:
                 host, port, type=socket.SOCK_STREAM
             )
         except OSError as exc:
-            data.server.error = f"cannot resolve {host}: {exc}"
+            # Only plain HTTP gets here with such a name (the gate checks tunnels).
+            reason = _reason(exc)
+            print(Event(normalize_host(host), port, "unresolved", reason).line(), flush=True)
+            data.server.error = f"agent-sandbox: the proxy cannot resolve {host} ({reason})"
             return
         addresses = [str(info[4][0]) for info in infos]
         if not addresses or any(_is_local(address) for address in addresses):
@@ -295,6 +335,26 @@ class Direct:
             return
         # Connect to the address that was checked, not to a second lookup's answer.
         data.server.address = (addresses[0], port)
+
+
+def _reason(exc: OSError) -> str:
+    return (exc.strerror or str(exc))[:MAX_DETAIL]
+
+
+async def _resolve_error(host: str, port: int) -> str | None:
+    try:
+        await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        return _reason(exc)
+    return None
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+    except ValueError:
+        return False
+    return True
 
 
 def _is_local(address: str) -> bool:

@@ -87,6 +87,14 @@ def test_observed_filtered_mode() -> None:
     assert misdirected is not None and "credential 'github' was sent to evil.com" in misdirected
     untrusted = seen.add(Event("jdk.example", 443, "untrusted"))
     assert untrusted is not None and untrusted.startswith("TLS refused by the client: jdk.example")
+    unresolved = seen.add(Event("pypi.corp", 443, "unresolved", "Name or service not known"))
+    assert (
+        unresolved
+        == "unknown host: pypi.corp (the proxy cannot resolve it: Name or service not known)"
+    )
+    unverified = seen.add(Event("pypi.corp", 443, "unverified", "self-signed certificate"))
+    assert unverified is not None and "pypi.corp (self-signed certificate;" in unverified
+    assert "[tls] ca_files" in unverified
     assert seen.candidates() == [("pypi.org", 2), ("a.org", 1)]
 
 

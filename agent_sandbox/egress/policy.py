@@ -32,7 +32,20 @@ PRIVATE_CIDRS = (
 # "untrusted": a client refused the proxy's certificate (reported after "allowed").
 # "misdirected": a request carried a credential's placeholder to a host the credential is not
 # bound to, or over plain HTTP; it was refused (the event's detail names the credential).
-Outcome = Literal["allowed", "refused", "denied", "internal", "port", "untrusted", "misdirected"]
+# "unresolved": the proxy cannot resolve the name of an allowed host (detail: the resolver's
+# error). "unverified": the proxy cannot verify the certificate of an allowed host (detail: the
+# verification error). Both after "allowed"; the request fails with a 502.
+Outcome = Literal[
+    "allowed",
+    "refused",
+    "denied",
+    "internal",
+    "port",
+    "untrusted",
+    "misdirected",
+    "unresolved",
+    "unverified",
+]
 OUTCOMES: tuple[Outcome, ...] = (
     "allowed",
     "refused",
@@ -41,6 +54,8 @@ OUTCOMES: tuple[Outcome, ...] = (
     "port",
     "untrusted",
     "misdirected",
+    "unresolved",
+    "unverified",
 )
 EVENT_PREFIX = "agent-sandbox-event "
 
@@ -312,7 +327,7 @@ class PathRefusal:
     ambiguous: bool = False
 
 
-MAX_PATH_SHOWN = 200
+MAX_DETAIL = 200  # characters of a path or an error in an event
 
 
 def decide_path(policy: Policy, host: str, target: str) -> PathRefusal | None:
@@ -333,7 +348,7 @@ def decide_path(policy: Policy, host: str, target: str) -> PathRefusal | None:
     )
     if not denied and not restricted:
         return None
-    shown = target.split("?", 1)[0][:MAX_PATH_SHOWN]
+    shown = target.split("?", 1)[0][:MAX_DETAIL]
     path = canonical_path(target)
     if path is None:
         return PathRefusal("denied" if denied else "refused", shown, ambiguous=True)
@@ -372,7 +387,8 @@ class Event:
     host: str
     port: int
     outcome: Outcome
-    # For "misdirected": the credential; for "refused" and "denied" by a path rule: the path.
+    # For "misdirected": the credential; for "refused" and "denied" by a path rule: the path;
+    # for "unresolved" and "unverified": the error.
     detail: str = ""
 
     def line(self) -> str:

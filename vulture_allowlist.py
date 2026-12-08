@@ -46,6 +46,7 @@ pytest_addoption
 pytest_collection_modifyitems
 pytestmark
 engine_mode
+fake_dns
 
 # tools/import_contracts.py: import-linter loads the contract from pyproject.toml
 # (`contract_types`) and uses its interface.

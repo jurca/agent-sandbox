@@ -12,12 +12,22 @@ from mitmproxy.proxy.context import Context
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 from mitmproxy.test import taddons, tflow, tutils
 
-from agent_sandbox.egress import Credential, Event, Policy, Upstream
+from agent_sandbox.egress import Credential, Event, Policy, Upstream, parse_event
 from agent_sandbox.egress.addon import DIRECT, INJECTED, Direct, Gate
 from agent_sandbox.egress.inject import Scrubber
 
 CORP = Upstream("http", "corp", 3128, "u", "p w")
 AUTH = "Basic dTpwIHc="
+
+
+@pytest.fixture(autouse=True)
+def fake_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gate's lookups: only names under .invalid fail."""
+
+    async def resolve_error(host: str, _port: int) -> str | None:
+        return "Name or service not known" if host.endswith(".invalid") else None
+
+    monkeypatch.setattr("agent_sandbox.egress.addon._resolve_error", resolve_error)
 
 
 def make_gate(tmp_path: Path, policy: Policy | None) -> Gate:
@@ -55,7 +65,7 @@ def test_connect_is_refused_with_a_reason(
     gate = make_gate(tmp_path, Policy(allowlist=("a.com",), denylist=("ads.a.com",)))
     for host, reason in [("b.com", "not in the allowlists"), ("ads.a.com", "deny")]:
         flow = connect_flow(host)
-        gate.http_connect(flow)
+        asyncio.run(gate.http_connect(flow))
         assert flow.response is not None and flow.response.status_code == 403
         assert reason in (flow.response.text or "")
     assert events(capsys) == [
@@ -68,8 +78,8 @@ def test_connect_is_routed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     policy = Policy(allowlist=("a.com", "git.corp"), no_proxy=("git.corp",), upstream=CORP)
     gate = make_gate(tmp_path, policy)
     upstream, direct = connect_flow("A.com"), connect_flow("git.corp")
-    gate.http_connect(upstream)
-    gate.http_connect(direct)
+    asyncio.run(gate.http_connect(upstream))
+    asyncio.run(gate.http_connect(direct))
     assert upstream.response is None and upstream.server_conn.via == ("http", ("corp", 3128))
     assert direct.response is None and direct.server_conn.via == DIRECT
     assert events(capsys) == [
@@ -81,7 +91,7 @@ def test_connect_is_routed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
 def test_nothing_passes_before_the_first_policy(tmp_path: Path) -> None:
     gate = make_gate(tmp_path, None)
     flow = connect_flow("a.com")
-    gate.http_connect(flow)
+    asyncio.run(gate.http_connect(flow))
     assert flow.response is not None and flow.response.status_code == 403
     client = tflow.tclient_conn()
     gate.client_connected(client)
@@ -92,7 +102,7 @@ def test_connect_on_a_used_connection_is_refused(tmp_path: Path) -> None:
     gate = make_gate(tmp_path, Policy(allowlist=("a.com",)))
     flow = connect_flow("a.com")
     flow.server_conn = tflow.tserver_conn()  # has been used for an earlier request
-    gate.http_connect(flow)
+    asyncio.run(gate.http_connect(flow))
     assert flow.response is not None and flow.response.status_code == 400
 
 
@@ -188,6 +198,55 @@ def test_clients_refusing_our_certificate_are_reported(
     assert events(capsys) == [Event("a.com", 443, "untrusted").line()]
 
 
+def test_servers_failing_verification_are_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gate = make_gate(tmp_path, Policy())
+    for error in ("Certificate verify failed: self-signed certificate in certificate chain",
+                  "The remote server does not speak TLS."):  # fmt: skip
+        context = tunnel_context("Pypi.corp")
+        context.server.error = error
+        gate.tls_failed_server(tls.TlsData(context.server, context))
+    assert events(capsys) == [
+        Event("pypi.corp", 443, "unverified", "self-signed certificate in certificate chain").line()
+    ]
+
+
+def test_tunnels_to_names_that_do_not_resolve_fail_with_the_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy = Policy(
+        allowlist=(".invalid", "192.0.2.10"), no_proxy=(".direct.invalid",), upstream=CORP
+    )
+    gate = make_gate(tmp_path, policy)
+
+    def connect_helper(client: connection.Client) -> str | None:
+        helper = connection.Server(address=DIRECT[1])
+        gate.server_connect(ServerConnectionHookData(helper, client))
+        return helper.error
+
+    unknown = connect_flow("no-such-host.direct.invalid")
+    asyncio.run(gate.http_connect(unknown))
+    assert unknown.response is None  # accepted: the reason comes in the tunnel
+    assert "cannot resolve no-such-host.direct.invalid" in str(connect_helper(unknown.client_conn))
+    assert connect_helper(tflow.tclient_conn()) is None
+    gate.client_disconnected(unknown.client_conn)
+    assert connect_helper(unknown.client_conn) is None
+    unresolved = Event(
+        "no-such-host.direct.invalid", 443, "unresolved", "Name or service not known"
+    )
+    assert events(capsys)[-1] == unresolved.line()
+    # Nothing to resolve; or resolved by the host's proxy.
+    for host in ("192.0.2.10", "no-such-host.invalid"):
+        flow = connect_flow(host)
+        asyncio.run(gate.http_connect(flow))
+        assert flow.response is None
+    assert [parse_event(line) for line in events(capsys)] == [
+        Event("192.0.2.10", 443, "allowed"),
+        Event("no-such-host.invalid", 443, "allowed"),
+    ]
+
+
 def test_servers_are_verified_with_the_trusted_cas(tmp_path: Path) -> None:
     gate = make_gate(tmp_path, None)
     with taddons.context(gate) as context:
@@ -219,6 +278,13 @@ def server_connect(host: str, port: int) -> connection.Server:
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "127.8.9.1", "0.0.0.0"])
 def test_direct_refuses_its_own_container(host: str) -> None:
     assert "resolves to this container" in str(server_connect(host, 8889).error)
+
+
+def test_direct_reports_names_that_do_not_resolve(capsys: pytest.CaptureFixture[str]) -> None:
+    server = server_connect("no-such-host.invalid", 80)
+    assert "cannot resolve no-such-host.invalid" in str(server.error)
+    event = parse_event(events(capsys)[0])
+    assert event is not None and event.outcome == "unresolved"
 
 
 def test_direct_connects_to_the_checked_address() -> None:

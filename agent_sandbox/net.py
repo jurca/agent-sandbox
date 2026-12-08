@@ -171,6 +171,13 @@ class Observed:
                     f"TLS refused by the client: {host} (it does not use the sandbox's CA "
                     "bundle; see [tls] passthrough)"
                 )
+            case "unresolved":
+                message = f"unknown host: {host} (the proxy cannot resolve it: {event.detail})"
+            case "unverified":
+                message = (
+                    f"TLS failed, certificate not trusted: {host} ({event.detail}; a private CA "
+                    "goes in [tls] ca_files of the user config)"
+                )
         key = (event.outcome, host + path)
         if key in self.reported:
             return None

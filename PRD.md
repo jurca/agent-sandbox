@@ -411,13 +411,20 @@ running are not interrupted and keep the access until the user restarts.
   refuses destinations that resolve to loopback or the unspecified address (a name such as
   `localtest.me` would otherwise tunnel back into the helper and around the gate); it connects to
   the address it checked, not to a second lookup's answer. Without a host proxy, everything goes
-  through the helper. Only clients on the sandbox network may use the gate.
+  through the helper. Only clients on the sandbox network may use the gate. The gate resolves
+  the name of every tunnel it sends through the helper at the CONNECT: the helper accepts a
+  tunnel before it connects, and could only close one whose name does not resolve. The gate
+  accepts such a tunnel too, but fails its server connection with the reason, which the client
+  gets in a 502 inside the tunnel (tools show that more readily than a refused CONNECT).
 - The proxy reports every decision as an `agent-sandbox-event {"host", "port", "outcome"}` line on
   stdout, i.e. the container log; outcomes are `allowed`, `refused` (not allowlisted), `denied`
   (denylist), `internal` (allow-all), `port`, `untrusted` (after `allowed`: the client refused
-  the proxy's certificate) and `misdirected` (a credential's placeholder to the wrong place;
-  `detail` names the credential); for `refused` and `denied` by a path rule, `detail` is the path
-  (without the query, at most 200 characters). mitmproxy's own output is limited to warnings.
+  the proxy's certificate), `misdirected` (a credential's placeholder to the wrong place;
+  `detail` names the credential), `unresolved` and `unverified` (after `allowed`: the proxy
+  cannot resolve the host's name, or verify its certificate; `detail` is the error, and `net`
+  points at `[tls] ca_files` for the latter); for `refused` and `denied` by a path rule, `detail`
+  is the path (without the query, at most 200 characters). mitmproxy's own output is limited to
+  warnings.
 - The proxy container runs as `nobody` (65534) with all capabilities dropped and `no-new-privileges`;
   on rootless engines that is a sub-uid owning nothing on the host. Its root filesystem stays
   writable because `cp` refuses read-only ones and does not reach a tmpfs; `/tmp` (the CA key)

@@ -333,7 +333,9 @@ def test_upstream_authorization() -> None:
 
 
 def test_events() -> None:
-    for outcome, detail in (("refused", ""), ("untrusted", ""), ("misdirected", "gh")):
+    for outcome, detail in (
+        ("refused", ""), ("untrusted", ""), ("misdirected", "gh"), ("unverified", "expired"),
+    ):  # fmt: skip
         event = Event("example.com", 443, outcome, detail)
         assert parse_event(f"2026-12-04T10:00:00Z {event.line()}\n") == event
     assert parse_event("[10:00:00.000] a mitmproxy warning") is None

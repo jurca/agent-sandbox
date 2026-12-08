@@ -79,6 +79,10 @@ NETWORK = """\
   through `{bundle}`: `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
   `NODE_EXTRA_CA_CERTS` and similar variables point at it. If a tool reports an untrusted
   certificate, point it at that bundle; never turn certificate verification off.
+- A `502` from the proxy means it could not reach an allowed server, for example a name it
+  cannot resolve, or a certificate it cannot verify (a private CA the user must add to
+  `[tls] ca_files`). Many tools only show the status: fetch the URL with `curl` to read the
+  reason in the body, then tell the user.
 """
 
 CREDENTIALS = """\
