@@ -57,7 +57,7 @@ _VOLUME_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*$")
 
 @dataclass(frozen=True)
 class MountSpec:
-    """An extra read-only bind mount.
+    """An extra bind mount, read-only unless `writable`.
 
     `source` is an absolute host path (`~` already expanded). `target` is absolute, or starts
     with `~` / `{home}` for the container user's home directory, which is only known once the
@@ -69,6 +69,7 @@ class MountSpec:
     target: str
     check_secrets: bool = True
     check_sockets: bool = True
+    writable: bool = False
 
 
 @dataclass(frozen=True)
@@ -378,7 +379,7 @@ def parse_project_config(data: TomlTable, where: str = CONFIG_FILE) -> ProjectCo
             raise SandboxError(f"{where}: mounts entry {index} must be a table.")
         _only(
             entry,
-            {"source", "target", "check_secrets", "check_sockets"},
+            {"source", "target", "check_secrets", "check_sockets", "writable"},
             f"{where} [[mounts]] #{index}",
         )
         source, target = entry.get("source"), entry.get("target", entry.get("source"))
@@ -394,18 +395,19 @@ def parse_project_config(data: TomlTable, where: str = CONFIG_FILE) -> ProjectCo
                 f"{where}: mounts entry {index}: target must be absolute or start with "
                 "`~` or `{home}`."
             )
-        checks: dict[str, bool] = {}
-        for key in ("check_secrets", "check_sockets"):
-            check = entry.get(key, True)
-            if not isinstance(check, bool):
+        flags: dict[str, bool] = {}
+        for key, default in (("check_secrets", True), ("check_sockets", True), ("writable", False)):
+            flag = entry.get(key, default)
+            if not isinstance(flag, bool):
                 raise SandboxError(f"{where}: mounts entry {index}: {key} must be true or false.")
-            checks[key] = check
+            flags[key] = flag
         mounts.append(
             MountSpec(
                 source.rstrip("/") or "/",
                 target.rstrip("/") or "/",
-                check_secrets=checks["check_secrets"],
-                check_sockets=checks["check_sockets"],
+                check_secrets=flags["check_secrets"],
+                check_sockets=flags["check_sockets"],
+                writable=flags["writable"],
             )
         )
 

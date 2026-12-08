@@ -108,7 +108,8 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
     as empty directories first);
   - for linked worktrees/submodules the git common dir (and per-worktree dir if outside it) ro at
     its identical host path;
-  - extra read-only mounts from config (`~` in the target is the container home);
+  - extra mounts from config (`~` in the target is the container home), read-only unless
+    `writable = true`;
   - state volumes under the container home;
   - a fresh tmpfs on `/tmp` (`rw,exec,nosuid,nodev,mode=1777`, no size cap), so `/tmp` starts
     empty on every start like on a rebooted host. `/var/tmp` stays on the container's disk.
@@ -213,8 +214,8 @@ Everything carries labels (`agent-sandbox.managed/role/id/workspace/version/spec
   `[env] pass`/`[env.set]`, `[workspace] protected` (default `.claude`, `.agents`, `.vscode`,
   `.idea`, `.devcontainer`), `[workspace] isolated` (default `.venv`, `node_modules`),
   `[workspace] secrets`, `secrets_except` and `secrets_history_depth` (section 8, "Secret files"),
-  `[[mounts]]` (`source`, `target` defaulting to `source`, always read-only), `[state] paths`
-  (default `.claude`, `.copilot`, `.local/share/opencode`, `.config/opencode`,
+  `[[mounts]]` (`source`, `target` defaulting to `source`, read-only unless `writable = true`),
+  `[state] paths` (default `.claude`, `.copilot`, `.local/share/opencode`, `.config/opencode`,
   `.cache/pre-commit`), `[proxy] base_image` and `connect_ports` (ports CONNECT tunnels may go to,
   default `[443]`), `[tls] passthrough` (hosts whose HTTPS the proxy does not decrypt, allowlist
   syntax; see §5), `[setup] create`/`start`. Unknown keys are errors; `[tls] ca_files` is refused
@@ -698,7 +699,11 @@ creation rolls back what it created on failure; at most one network session per 
 - Extra mount sources must exist, may not be sockets/devices, and may not be (or contain, or be inside)
   sensitive trees (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gcloud`,
   `~/.config/gh`, `/run`, `/proc`, `/sys`, `/dev`, toolkit config/state/runtime dirs...). Targets
-  (after `~` expansion) may not be the workspace, inside it, or a parent of it.
+  (after `~` expansion) may not be the workspace, inside it, or a parent of it, nor the target of
+  a state volume. A writable mount's source may not be (or contain, or be inside) the workspace
+  or an external git dir: it would be a second, writable way to `.git`, `.agent-sandbox` and the
+  protected paths. Writable mounts are shared trees like the workspace: rootless docker gives
+  them the ACLs, `repair` reclaims files in them and `doctor` scans them for root-owned files.
 - Protected and isolated paths may not pass through a symlink at any component (a mount there
   would leave the workspace). An isolated path that exists as a file is an error; a protected one
   may be a file.

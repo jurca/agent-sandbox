@@ -51,8 +51,9 @@ isolated = [".venv", "node_modules"]
 # Directories below the container user's home that survive `rm` and `recreate`.
 paths = [".claude", ".copilot", ".local/share/opencode", ".config/opencode", ".cache/pre-commit"]
 
-# Extra read-only bind mounts. The source must exist and must not contain unix sockets.
-# `~` in source is your home directory; `~` in target is the container user's home.
+# Extra bind mounts, read-only unless `writable = true`. The source must exist and must not
+# contain unix sockets. `~` in source is your home directory; `~` in target is the container
+# user's home.
 # [[mounts]]
 # source = "~/.config/pypoetry"
 # target = "~/.config/pypoetry"
@@ -65,6 +66,12 @@ paths = [".claude", ".copilot", ".local/share/opencode", ".config/opencode", ".c
 # source = "/data/datasets"
 # check_secrets = false
 # check_sockets = false
+# Harness state shared by your sandboxes (not by the host's harness: see `help security`);
+# take its directory out of [state] paths:
+# [[mounts]]
+# source = "~/.local/share/agent-sandbox-claude"
+# target = "~/.claude"
+# writable = true
 
 # [proxy]
 # base_image = "docker.ops.corp.example/upstream/mitmproxy:12"

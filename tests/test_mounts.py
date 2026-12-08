@@ -112,6 +112,33 @@ def test_validate_extra_mounts_allows_similar_target(home: Path) -> None:
     assert validate([MountSpec(str(home / "projects"), "/w/proj2")], home)
 
 
+def test_validate_extra_mounts_writable(home: Path) -> None:
+    data = home / "projects" / "data"
+    result = validate([MountSpec(str(data), "/data", writable=True)], home)
+    assert result == [BindMount(str(data), "/data", readonly=False)]
+
+
+@pytest.mark.parametrize("source", ["/w/proj", "/w/proj/sub", "/w", "/git/common"])
+def test_validate_extra_mounts_refuses_writable_overlap_with_workspace(
+    tmp_path: Path, source: str
+) -> None:
+    for rel in ("w/proj/sub", "git/common"):
+        (tmp_path / rel).mkdir(parents=True)
+    spec = MountSpec(str(tmp_path) + source, "/data", writable=True)
+    with pytest.raises(SandboxError, match=r"Writable mount source .* overlaps"):
+        validate_extra_mounts(
+            [spec],
+            tmp_path / "home",
+            workspace=tmp_path / "w" / "proj",
+            container_home="/home/dev",
+            git_dirs=[tmp_path / "git" / "common"],
+        )
+    readonly = MountSpec(spec.source, "/data")
+    assert validate_extra_mounts(
+        [readonly], tmp_path / "home", workspace=tmp_path / "w" / "proj", container_home="/h"
+    )
+
+
 @pytest.mark.parametrize(
     ("target", "expanded"),
     [("~", "/home/dev"), ("~/.agents/skills", "/home/dev/.agents/skills"),

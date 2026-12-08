@@ -183,6 +183,7 @@ class Plan:
     isolated: list[tuple[str, str]]  # (volume name, absolute path inside the workspace)
     ownership: str
     repositories: tuple[str, ...] = ()  # inside the workspace, relative to it
+    extra: tuple[BindMount, ...] = ()  # the [[mounts]] entries, also in `mounts`
 
 
 def readonly_in_repositories(ctx: Context) -> list[str]:
@@ -225,18 +226,29 @@ def make_plan(ctx: Context, home: str | None = None) -> Plan:
         path = workspace_path(root, rel)
         mounts.append(BindMount(str(path), str(path), readonly=True))
     mounts.append(BindMount(str(trust.host_dir(project)), trust.CONTAINER_DIR, readonly=True))
-    mounts += validate_extra_mounts(
+    home = home or f"/home/{ctx.username}"
+    extra = validate_extra_mounts(
         ctx.config.mounts,
         Path.home(),
         workspace=root,
-        container_home=home or f"/home/{ctx.username}",
+        container_home=home,
+        git_dirs=layout.external_dirs,
     )
+    for rel in ctx.config.state_paths:
+        target = str(PurePosixPath(home) / rel)
+        if any(m.target == target for m in extra):
+            raise SandboxError(
+                f"Mount target {target} is also a state volume ([state] paths {rel!r}); remove "
+                "one of them."
+            )
+    mounts += extra
     volumes = [(project.state_volume(ctx.state_scope, rel), rel) for rel in ctx.config.state_paths]
     isolated = [
         (project.isolated_volume(rel), str(workspace_path(root, rel)))
         for rel in ctx.config.isolated
     ]
-    return Plan(layout, mounts, volumes, isolated, ownership_mode(ctx.engine), ctx.repositories)
+    ownership = ownership_mode(ctx.engine)
+    return Plan(layout, mounts, volumes, isolated, ownership, ctx.repositories, tuple(extra))
 
 
 # --- mounts that the host can take away ---------------------------------------------------
@@ -729,16 +741,46 @@ def share_workspace(ctx: Context, plan: Plan, host_uid: int) -> int:
 
 
 def shared_trees(ctx: Context, plan: Plan) -> list[tuple[Path, tuple[str, ...]]]:
-    """Host trees the sandbox user may write, each with the paths (relative to it) to skip."""
+    """Host trees the sandbox user may write, each with the paths (relative to it) to skip.
+
+    Writable extra mounts never overlap the workspace or its git dirs (`validate_extra_mounts`);
+    what other mounts cover inside one is skipped.
+    """
     skip = (
         PROJECT_DIR,
         *ctx.config.protected,
         *ctx.config.isolated,
         *nested_readonly(ctx, plan.repositories),
     )
+    extra = [
+        (Path(m.source), tuple(covered_inside(plan, m.target)))
+        for m in plan.extra
+        if not m.readonly
+    ]
     if ctx.git_mode != "rw":
-        return [(ctx.project.root, (".git", *skip))]
-    return [(ctx.project.root, skip), *((d, ()) for d in plan.layout.external_dirs)]
+        return [(ctx.project.root, (".git", *skip)), *extra]
+    return [(ctx.project.root, skip), *((d, ()) for d in plan.layout.external_dirs), *extra]
+
+
+def covered_inside(plan: Plan, target: str) -> list[str]:
+    """Bind mount targets below `target`, relative to it."""
+    top = PurePosixPath(target)
+    return [
+        str(PurePosixPath(m.target).relative_to(top))
+        for m in plan.mounts
+        if top in PurePosixPath(m.target).parents
+    ]
+
+
+def container_path(plan: Plan, host_path: str) -> str:
+    """Where the sandbox sees a path of a shared tree: writable extra mounts have their own
+    target; the workspace and git dirs keep their host paths."""
+    path = PurePosixPath(host_path)
+    for mount in plan.extra:
+        source = PurePosixPath(mount.source)
+        if not mount.readonly and (path == source or source in path.parents):
+            return str(PurePosixPath(mount.target) / path.relative_to(source))
+    return host_path
 
 
 # `find -maxdepth 0` tests each listed path itself (never its contents) as the container sees
@@ -787,7 +829,7 @@ def reclaim_workspace(ctx: Context, plan: Plan) -> tuple[int, int]:
             break
         attempted.update(pending)
         changed: set[str] = set()
-        for batch in batches(pending):
+        for batch in batches([container_path(plan, path) for path in pending]):
             result = engine.run(
                 "exec", "--user", "0", project.workspace_container, "sh", "-c", _RECLAIM,
                 "sh", str(ctx.uid), str(ctx.gid), str(to_uid), str(to_gid), *batch,

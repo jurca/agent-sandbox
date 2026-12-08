@@ -459,6 +459,33 @@ def test_state_dirs_belong_to_the_user_and_survive_recreate(env: Env, scratch: P
     assert sh(env, scratch, 'cat "$HOME/.claude/marker" 2>/dev/null || echo gone') == "gone\n"
 
 
+def test_writable_mounts_are_shared_with_the_host(env: Env, scratch: Path) -> None:
+    shared, data = env.base / "harness-state", env.base / "data"
+    shared.mkdir(exist_ok=True)
+    data.mkdir(exist_ok=True)
+    config = scratch / ".agent-sandbox" / "config.toml"
+    config.write_text(
+        config.read_text()
+        + f'\n[[mounts]]\nsource = "{shared}"\ntarget = "~/.harness"\nwritable = true\n'
+        + f'\n[[mounts]]\nsource = "{data}"\ntarget = "/data"\n'
+    )
+    approve(env, scratch)
+    out = sh(
+        env, scratch, 'echo hi > "$HOME/.harness/session"; touch /data/x 2>/dev/null || echo ro'
+    )
+    assert out == "ro\n"
+    session = shared / "session"
+    assert session.read_text() == "hi\n"
+    # Under rootless docker the sandbox user's sub-uid owns it; the default ACL lets the host
+    # user write it all the same, and the host user's files are writable in the sandbox.
+    with session.open("a") as handle:
+        handle.write("host\n")
+    (shared / "host-file").write_text("x")
+    assert sh(env, scratch, 'echo y >> "$HOME/.harness/host-file" && echo w') == "w\n"
+    ok(env, scratch, "repair")  # hands the sandbox's files back to the host user
+    assert session.stat().st_uid == os.getuid()
+
+
 def test_tmp_is_a_fresh_executable_tmpfs_on_every_start(env: Env, scratch: Path) -> None:
     script = (
         "awk '$2 == \"/tmp\" { print $3 }' /proc/mounts;"

@@ -429,7 +429,9 @@ def lsm_confinement(label: str, modules: set[str], *, rootless: bool) -> tuple[s
 
 
 def _some(paths: list[Path], root: Path, limit: int = 5) -> str:
-    shown = ", ".join(str(path.relative_to(root)) for path in paths[:limit])
+    shown = ", ".join(
+        str(path.relative_to(root) if path.is_relative_to(root) else path) for path in paths[:limit]
+    )
     return shown + (f" and {len(paths) - limit} more" if len(paths) > limit else "")
 
 

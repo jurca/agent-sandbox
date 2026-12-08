@@ -862,6 +862,55 @@ def test_share_workspace_includes_git_only_when_rw(
     assert calls == [(tree.resolve(), COVERED), (repo / ".git", ())]
 
 
+def test_writable_mounts_are_shared_trees(configured: Path, tmp_path: Path) -> None:
+    shared, data = tmp_path / "shared", tmp_path / "data"
+    shared.mkdir()
+    data.mkdir()
+    mounts = [MountSpec(str(shared), "~/.harness", writable=True), MountSpec(str(data), "/data")]
+    ctx = make_ctx(configured, config=ProjectConfig(image=IMAGE, mounts=mounts))
+    plan = make_plan(ctx, "/home/dev")
+    assert BindMount(str(shared), "/home/dev/.harness", readonly=False) in plan.mounts
+    assert BindMount(str(data), "/data") in plan.mounts
+    assert [tree for tree, _ in shared_trees(ctx, plan)] == [configured, shared]
+
+
+def test_reclaim_covers_writable_mounts_at_their_target(
+    configured: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared, skills = tmp_path / "shared", tmp_path / "skills"
+    shared.mkdir()
+    skills.mkdir()
+    mounts = [
+        MountSpec(str(shared), "~/.harness", writable=True),
+        MountSpec(str(skills), "~/.harness/skills"),  # read-only inside the writable one
+    ]
+    ctx = make_ctx(configured, config=ProjectConfig(image=IMAGE, mounts=mounts))
+    plan = make_plan(ctx, "/home/dev")
+    assert shared_trees(ctx, plan)[-1] == (shared, ("skills",))
+    walks: list[Path] = []
+
+    def fake_foreign(root: Path, exclude: frozenset[str], uid: int, gid: int) -> list[str]:
+        walks.append(root)
+        return [str(root / "session")]
+
+    monkeypatch.setattr(sandbox, "foreign_paths", fake_foreign)
+    engine = reclaim_engine(ctx, "0 0", lambda paths: "")
+    sandbox.reclaim_workspace(ctx, plan)
+    assert walks == [configured, shared]
+    (call,) = root_execs(engine, ctx)
+    assert list(call[12:]) == [str(configured / "session"), "/home/dev/.harness/session"]
+
+
+def test_mount_target_on_a_state_volume_is_refused(configured: Path, tmp_path: Path) -> None:
+    (shared := tmp_path / "shared").mkdir()
+    mounts = [MountSpec(str(shared), "~/.claude", writable=True)]
+    ctx = make_ctx(configured, config=ProjectConfig(image=IMAGE, mounts=mounts))
+    with pytest.raises(SandboxError, match=r"also a state volume \(\[state\] paths '.claude'"):
+        make_plan(ctx, "/home/dev")
+    ctx.config.state_paths = [".copilot"]
+    assert make_plan(ctx, "/home/dev")
+
+
 def test_proxy_is_unprivileged_and_configured_before_start(configured: Path) -> None:
     engine = FakeEngine()
     ctx = make_ctx(configured, engine)

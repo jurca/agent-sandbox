@@ -128,10 +128,10 @@ Everything else in {PROJECT_DIR}/ is approved as well (a Dockerfile may copy it)
                    .env.sample .env.template
   [workspace] secrets_history_depth
                    also search this many newest commits when creating the sandbox (default: off)
-  [[mounts]]       extra read-only bind mounts: source, target (default: source); `~` is
-                   your home in source and the container home in target; check_secrets = false
-                   and check_sockets = false skip the (bounded) secret file and unix socket
-                   checks of the mount
+  [[mounts]]       extra bind mounts, read-only unless writable = true: source, target
+                   (default: source); `~` is your home in source and the container home in
+                   target; check_secrets = false and check_sockets = false skip the (bounded)
+                   secret file and unix socket checks of the mount (see `help security`)
   [state] paths    directories under the container home kept in a volume
                    (per workspace by default; default: .claude .copilot .local/share/opencode
                    .config/opencode .cache/pre-commit)
@@ -338,6 +338,11 @@ SECURITY NOTES
   mount; in a rootful engine it can create root-owned and setuid files in the workspace
   (`agent-sandbox doctor` lists them). Do not start a harness from a root shell; that cannot
   be prevented, only discouraged.
+- A `writable = true` mount lets the agent change those host files, for every sandbox that
+  mounts them (sharing harness logins, plugins and sessions between workspaces). Never mount
+  writable what the host runs or reads as configuration: shell startup files, bin directories,
+  or the harness state your host harness uses (its hooks and MCP servers would run on the host).
+  A writable mount may not overlap the workspace or its git directories.
 - Review agent changes on the host: `.git` and the protected paths are read-only in the
   container, but files the agent wrote (scripts, Makefiles, .envrc) are yours to inspect
   before you run them. Gitignored files do not show up in `git diff`; that is why

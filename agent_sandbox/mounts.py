@@ -74,10 +74,25 @@ def expand_home(target: str, container_home: str) -> str:
     return target
 
 
+def _overlap(a: Path, b: Path) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
 def validate_extra_mounts(
-    specs: Iterable[MountSpec], home: Path, *, workspace: Path, container_home: str
+    specs: Iterable[MountSpec],
+    home: Path,
+    *,
+    workspace: Path,
+    container_home: str,
+    git_dirs: Iterable[Path] = (),
 ) -> list[BindMount]:
+    """`git_dirs`: git dirs outside the workspace (a worktree's), mounted on their own.
+
+    A writable mount may not overlap the workspace or these: it would be a second, writable way
+    to `.git`, `.agent-sandbox` and the protected paths.
+    """
     sensitive = sensitive_paths(home)
+    own = [workspace.resolve(), *(d.resolve() for d in git_dirs)]
     root = PurePosixPath(workspace)
     mounts: list[BindMount] = []
     for spec in specs:
@@ -89,21 +104,29 @@ def validate_extra_mounts(
         if stat.S_ISSOCK(mode) or stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
             raise SandboxError(f"Mount source {spec.source} is a socket or device; refusing.")
         for protected in sensitive:
-            if (
-                resolved == protected
-                or protected in resolved.parents
-                or resolved in protected.parents
-            ):
+            if _overlap(resolved, protected):
                 raise SandboxError(
                     f"Mount source {spec.source} would expose {protected} to the sandbox; refusing."
                 )
+        if spec.writable:
+            for path in own:
+                if _overlap(resolved, path):
+                    raise SandboxError(
+                        f"Writable mount source {spec.source} overlaps {path}, which the sandbox "
+                        "mounts itself (with read-only parts); refusing."
+                    )
         target = PurePosixPath(expand_home(spec.target, container_home))
         if target == root or root in target.parents:
             raise SandboxError(f"Mount target {target} is inside the workspace {root}; refusing.")
         if target in root.parents:
             raise SandboxError(f"Mount target {target} would cover the workspace {root}; refusing.")
         mounts.append(
-            BindMount(str(resolved), str(target), readonly=True, scan_sockets=spec.check_sockets)
+            BindMount(
+                str(resolved),
+                str(target),
+                readonly=not spec.writable,
+                scan_sockets=spec.check_sockets,
+            )
         )
     return mounts
 
